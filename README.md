@@ -2,9 +2,12 @@
 
 A plugin for Kerbal Space Program 1.12 that turns crashes into slow motion. When the craft you fly hits something, or is about to, physics warp drops to a slow-motion rate so you can watch the impact (or still save the landing). When it is over, the game returns to normal speed by itself.
 
+Inspired by the deathcam in GTA.
+
 - **No dependencies.** Works with stock KSP. It does not need Better Time Warp, and it leaves Better Time Warp alone if you use it.
 - **KSP version:** made and tested on 1.12.5; should work on any 1.12.x.
 - **Licence:** GPL-3.0 (see [LICENSE](LICENSE)).
+- **Recommended** Install the mod "Volumetric Explosion FX" alongside this, to enjoy more realistic explosions and part disintegration in slow motion.
 
 ## What to look for
 
@@ -85,4 +88,4 @@ Copy `src/bin/Release/SlowMoImpacts.dll` into `GameData/SlowMoImpacts/Plugins/`.
 
 ## Licence
 
-Copyright (C) 2026 silkiebear. Slow-motion Impacts is free software under the GNU General Public License version 3 (GPL-3.0-only); see [LICENSE](LICENSE). It comes with no warranty.
+Copyright (C) 2026 silkiebear. Slow-motion Impacts is free software under the GNU General Public License version 3 (GPL-3.0-only); see [LICENSE](LICENSE). It comes with no warranty. Jeb was harmed many times during tests of this mod.
