@@ -1,0 +1,13 @@
+{
+  "NAME": "Slow-motion Impacts",
+  "URL": "https://raw.githubusercontent.com/silkiebear/SlowMoImpacts/main/SlowMoImpacts/SlowMoImpacts.version",
+  "DOWNLOAD": "https://github.com/silkiebear/SlowMoImpacts/releases",
+  "GITHUB": {
+    "USERNAME": "silkiebear",
+    "REPOSITORY": "SlowMoImpacts",
+    "ALLOW_PRE_RELEASE": false
+  },
+  "VERSION": { "MAJOR": 0, "MINOR": 3, "PATCH": 2, "BUILD": 1 },
+  "KSP_VERSION": { "MAJOR": 1, "MINOR": 12, "PATCH": 5 },
+  "KSP_VERSION_MIN": { "MAJOR": 1, "MINOR": 12, "PATCH": 0 }
+}

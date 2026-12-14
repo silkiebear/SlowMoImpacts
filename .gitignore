@@ -1,0 +1,9 @@
+# Build output and editor files
+src/bin/
+src/obj/
+.vs/
+*.user
+# The built plugin goes into the release zip, not into the repository
+SlowMoImpacts/Plugins/
+# Per-player settings, written by the plugin in the game's GameData folder
+SlowMoImpacts/PluginData/
