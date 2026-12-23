@@ -1,26 +1,26 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- SlowMoImpacts KSP plugin. SDK-style project, .NET Framework 4.7.2 (KSP 1.12.5, Unity 2019.4 Mono). Build with tools\build.ps1 (offline restore). Version 0.3.2.1 = subtier 3b1 (welcome message, on at contact by default, Craft and Kerbals off by default, warp log line, alt= on part loss, own slow motion from KSP's target rate, coloured window note; version rule in notes\phases.txt). Version 0.3.1.1 = subtier 3a1 ( re-arm without bypass after a player end, one report per incident, At contact default, min step 0.05, water and own-slow-motion fixes, gear impactDamageVelocity, look-ahead in the window, auto-end with an ease back to 1x). 0.2.3 = tier 2e1. VehiclesModule: CraftShape uses WheelCollider (CS1069 otherwise, 2e1). -->
+  <!-- SlowMoImpacts KSP plugin ("Slow-motion Impacts"). SDK-style project, .NET Framework 4.7.2 (KSP 1.12.5, Unity 2019.4 Mono). -->
   <PropertyGroup>
     <TargetFramework>net472</TargetFramework>
     <AssemblyName>SlowMoImpacts</AssemblyName>
     <RootNamespace>SlowMoImpacts</RootNamespace>
     <LangVersion>7.3</LangVersion>
-    <Version>0.3.2.1</Version>
-    <AssemblyVersion>0.3.2.1</AssemblyVersion>
-    <FileVersion>0.3.2.1</FileVersion>
+    <Version>0.3.8.1</Version>
+    <AssemblyVersion>0.3.8.1</AssemblyVersion>
+    <FileVersion>0.3.8.1</FileVersion>
     <OutputType>Library</OutputType>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>bin\$(Configuration)\</OutputPath>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <Deterministic>true</Deterministic>
     <DebugType>portable</DebugType>
-    <!-- KspRefs: the folder with KSP's managed DLLs. Default: the agent VM's refs folder. To build elsewhere pass your own, for example
+    <!-- KspRefs: the folder with KSP's managed DLLs. Default: a refs folder two levels above src. To build elsewhere pass your own, for example
          dotnet build -c Release -p:KspRefs="C:\Games\Kerbal Space Program\KSP_x64_Data\Managed" -->
     <KspRefs Condition="'$(KspRefs)' == ''">$(MSBuildProjectDirectory)\..\..\refs\original-refs\KSP_x64_Data\Managed</KspRefs>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Reference assemblies for net472 without a Developer Pack. Must be in the offline feed C:\nuget-local (with its .net472 companion package). -->
+    <!-- Reference assemblies for net472 without a Developer Pack. -->
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
   </ItemGroup>
 

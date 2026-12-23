@@ -16,9 +16,15 @@ namespace SlowMoImpacts
 
         // Ramp into the slowest step (spec S4.1a, 11 Dec 2026). A jump from 1x straight to 0.01x tore a plane apart in the
         // first physics steps, with and without this mod (2c2), because KSP makes the physics step 100 times shorter at once
-        // (TimeWarp.updateRate: Time.fixedDeltaTime = 0.02 x rate). The ramp halves the rate once per physics step instead:
-        // about 7 steps and 0.02 game seconds from 1x to 0.01x, so the look-ahead time is not used up.
-        internal const float RampFactor = 0.5f;
+        // (TimeWarp.updateRate: Time.fixedDeltaTime = 0.02 x rate). The ramp lowers the rate once per physics step instead
+        // (until 0.3.5.1 it halved it: about 7 steps and 0.02 game seconds from 1x to 0.01x), so the look-ahead time is not used up.
+        // CHANGED 0.3.6.1 (spec S4.1a, owner 19 Dec 2026 after 3e2): the gentle ramp of the 0.3.5.1 test build is the only ramp; each
+        // step is 0.8 of the one before, about 13 steps and 0.08 game s from 1x to 0.05x. K from 3e2: with the factor 0.5, joints
+        // snapped inside the ramp (0.010 to 0.020 game s) in 6 of 13 rover sessions and in the resting debris of 3 of 5 kerbal
+        // sessions; with 0.8, in 0 of 29 sessions (7 rover, 22 plane). I 60: the solver starts each step from the push of the step
+        // before, and Unity reads a joint's force as that push divided by the step, so a step that shrinks to half reads twice the
+        // force and a step that shrinks to 0.8 reads 1.25 times. The window checkbox " Gentle ramp (test build)" is gone.
+        internal const float RampFactor = 0.8f;
         private static bool ramping;
         private static float rampTarget;
         private static int rampIndex;
@@ -167,7 +173,7 @@ namespace SlowMoImpacts
             }
             index = Mathf.Min(3, rates.Length - 1);
             rate = rates[index];
-            // First ramp step: half of the current speed (at most 1x), never slower than the target.
+            // First ramp step: RampFactor of the current speed (at most 1x), never slower than the target.
             float now = Time.timeScale > 0f ? Mathf.Min(1f, Time.timeScale) : 1f;
             float first = Mathf.Max(rate, now * RampFactor);
             rates[index] = first;

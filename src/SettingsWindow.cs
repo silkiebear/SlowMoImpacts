@@ -4,7 +4,7 @@ using UnityEngine;
 
 namespace SlowMoImpacts
 {
-    // Settings window (spec S6.3, layout of 9 Dec 2026, texts of 11 Dec 2026, Watch row and report checkbox of 0.2.3, mode order, look-ahead and auto-end of 0.3.1.1, coloured note of 0.3.2.1): KSP's own GUI skin. Opened and closed by a right click on the launcher button,
+    // Settings window (spec S6.3, layout of 9 Dec 2026, texts of 11 Dec 2026, Watch row and report checkbox of 0.2.3, mode order, look-ahead and auto-end of 0.3.1.1, coloured note of 0.3.2.1, ramp-guard checkbox of the 0.3.3.1 test build, At impact wording, dimmed Watch buttons and the push-limit checkbox of the 0.3.4.1 test build, the saved push-limit checkbox of 0.3.5.1, its warning line and no test checkboxes in 0.3.6.1, the diagnostics checkbox in 0.3.8.1): KSP's own GUI skin. Opened and closed by a right click on the launcher button,
     // closed by the small "x" in the top-right corner. Owned by SlowMoController, which calls Draw from OnGUI.
     // Frame, "x", separators, dimmed help text and click lock adapted from VolumetricsPerformance 0.3.0 SettingsWindow.
     internal sealed class SettingsWindow
@@ -16,9 +16,16 @@ namespace SlowMoImpacts
 
         private const string ToggleLabel = " Slow-motion Impacts ON";
         private const string ReportLabel = " Impact report in messages";
+        private const string DiagLabel = " Diagnostics in log";   // NEW 0.3.8.1 (spec S6.3e1b)
         private const string AutoEndLabel = " End slow motion by itself";
+        private const string PushLabel = " Limit overlap push";   // NEW 0.3.5.1 (spec S4.10, S6.3e3)
+        // NEW 0.3.6.1 (spec S6.3e3, owner 19 Dec 2026: keep the push limit on, with a short warning when it is off). K from 3e2 T9:
+        // with the checkbox off, resting debris about 170 m away exploded when a kerbal's slow motion started (about 80 parts lost in
+        // 2 of 2 runs); with it on, 0, 0 and 20 parts in 3 runs.
+        private const string PushOffNote = "Off: nearby debris may explode.";
         private const string LastWatchNote = "At least one must stay on.";
         private const float NoteSeconds = 3f;
+        private const float DimAlpha = 0.4f;     // Watch buttons that cannot trigger now (spec S6.3d, NEW 0.3.4.1)
         // Mode-button images: the 24-pixel copies of the two "on" toolbar icons, so players see which badge means
         // which mode (spec S6.3c). Missing file: the button shows its text only, one log line.
         private static readonly string[] BadgeNames = { "slowmo-on-predict-24", "slowmo-on-contact-24" };
@@ -52,13 +59,17 @@ namespace SlowMoImpacts
         private GUIStyle otherStyle;
         private GUIStyle watchOnStyle;
         private GUIStyle watchOffStyle;
+        private GUIStyle warnStyle;
+        // Whether the push-off note is drawn, set only in the Layout pass so every IMGUI pass of a frame draws the same controls.
+        private bool pushNoteShown;
         private string statusNote = "";
         private float statusNoteUntil = -1f;
         private static Texture2D lineTexture;
 
         // stateText: the status line. switchChanged: called with "enabled" or "mode" after the checkbox or a mode button
         // changed a setting (the controller posts the message and logs it), with "watch" or "report" after a Watch button or
-        // the report checkbox (log line only).
+        // the report checkbox, "autoend" after the auto-end checkbox, "push" after the push-limit checkbox (log line only), "diagnostics"
+        // after the diagnostics checkbox.
         internal SettingsWindow(Func<string> stateText, Action<string> switchChanged)
         {
             describeStatus = stateText;
@@ -184,6 +195,13 @@ namespace SlowMoImpacts
                 noteStyle.wordWrap = true;
                 noteStyle.fontStyle = FontStyle.Bold;
             }
+            if (warnStyle == null)
+            {
+                warnStyle = new GUIStyle(GUI.skin.label);
+                warnStyle.wordWrap = true;
+                warnStyle.fontStyle = FontStyle.Bold;
+                warnStyle.normal.textColor = NotSavedColor;
+            }
             if (closeStyle == null)
             {
                 closeStyle = new GUIStyle(GUI.skin.button);
@@ -265,10 +283,12 @@ namespace SlowMoImpacts
                 }
 
                 // c) Trigger mode: two buttons, the selected one highlighted. A click sets that mode and turns the mod on.
-                // "At contact" comes first: it is the mode of a new install (owner, 12 Dec 2026).
+                // "At impact" comes first: it is the mode of a new install (owner, 12 Dec 2026). CHANGED 0.3.4.1 (owner, 18 Dec
+                // 2026): the contact mode is called "At impact" wherever a player reads it; the settings file and the log keep
+                // "contact".
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("Trigger:", GUILayout.Width(58f));
-                ModeButton(false, " At contact", 1);
+                ModeButton(false, " At impact", 1);
                 ModeButton(true, " Before impact", 0);
                 GUILayout.EndHorizontal();
 
@@ -294,6 +314,18 @@ namespace SlowMoImpacts
                     }
                 }
 
+                // e1b) NEW 0.3.8.1 (owner, 23 Dec 2026): detailed lines in KSP.log, off by default (key diagnostics).
+                bool diagOn = GUILayout.Toggle(Settings.DiagnosticsOn, DiagLabel);
+                if (diagOn != Settings.DiagnosticsOn)
+                {
+                    Settings.DiagnosticsOn = diagOn;
+                    Settings.Save("diagnostics from window");
+                    if (onSwitchChanged != null)
+                    {
+                        onSwitchChanged("diagnostics");
+                    }
+                }
+
                 // e2) NEW 0.3.1.1 (spec S4.7): the mod ends its own slow motion after the time set below without danger.
                 bool autoOn = GUILayout.Toggle(Settings.AutoEnd, AutoEndLabel);
                 if (autoOn != Settings.AutoEnd)
@@ -305,6 +337,31 @@ namespace SlowMoImpacts
                         onSwitchChanged("autoend");
                     }
                 }
+
+                // e3) CHANGED 0.3.5.1 (spec S4.10, owner 19 Dec 2026): the push limit is a player setting, saved (key pushLimit).
+                bool pushOn = GUILayout.Toggle(Settings.PushLimitOn, PushLabel);
+                if (pushOn != Settings.PushLimitOn)
+                {
+                    Settings.PushLimitOn = pushOn;
+                    Settings.Save("push from window");
+                    if (onSwitchChanged != null)
+                    {
+                        onSwitchChanged("push");
+                    }
+                }
+
+                // NEW 0.3.6.1 (spec S6.3e3): a short red-orange line under the checkbox while it is off. Decided in the Layout pass only,
+                // so a click in this frame changes the controls from the next frame on (IMGUI needs the same controls in every pass).
+                if (Event.current.type == EventType.Layout)
+                {
+                    pushNoteShown = !Settings.PushLimitOn;
+                }
+                if (pushNoteShown)
+                {
+                    GUILayout.Label(PushOffNote, warnStyle);
+                }
+                // The test checkboxes of 0.3.5.1 (own-pieces guard, gentle ramp) are gone in 0.3.6.1 (spec S6.3e4): the guard was
+                // removed and the gentle ramp is the only ramp.
 
                 Separator();
 
@@ -407,11 +464,21 @@ namespace SlowMoImpacts
         }
 
         // One Watch button (spec S6.3d): bold yellow when on, grey when off; a click switches it, except the last one that is
-        // on, which stays on with a note in the status line.
+        // on, which stays on with a note in the status line. NEW 0.3.4.1 (owner, 18 Dec 2026): drawn dimmed (DimAlpha) when it
+        // cannot start slow motion for the craft you fly now (SlowMoController.WatchApplies); it still works when clicked.
         private void WatchButton(int which, string text)
         {
             bool on = WatchValue(which);
-            if (!GUILayout.Button(text, on ? watchOnStyle : watchOffStyle, GUILayout.Height(24f), GUILayout.ExpandWidth(true)))
+            SlowMoController controller = SlowMoController.Instance;
+            bool applies = controller == null || controller.WatchApplies(which);
+            Color oldColor = GUI.color;
+            if (!applies)
+            {
+                GUI.color = new Color(oldColor.r, oldColor.g, oldColor.b, oldColor.a * DimAlpha);
+            }
+            bool clicked = GUILayout.Button(text, on ? watchOnStyle : watchOffStyle, GUILayout.Height(24f), GUILayout.ExpandWidth(true));
+            GUI.color = oldColor;
+            if (!clicked)
             {
                 return;
             }

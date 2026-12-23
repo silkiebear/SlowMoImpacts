@@ -24,6 +24,8 @@ namespace SlowMoImpacts
         internal float Radius;        // sweep sphere radius used, -1 when no sweep (S2.4e)
         internal string Category;     // ground | water | craft | kerbals | partloss (Watch row, S2.7)
         internal string Cause;        // part loss only: die | joint | gear (S2.8)
+        // NEW 0.3.7.1 (spec S2.3e): for a contact, Unity's relative speed before the plausibility bound; -1 when not a contact.
+        internal float RawSpeed;
 
         // The speed that was compared with the threshold: the full relative speed for contacts and deployables, else the
         // normal speed.
@@ -37,7 +39,7 @@ namespace SlowMoImpacts
             get
             {
                 return new ImpactEvent { Hit = false, Source = "", Side = "own", OwnPart = "", Slope = -1f, NormalKind = "none", What = "",
-                    Layer = -1, Radius = -1f, Category = "", Cause = "" };
+                    Layer = -1, Radius = -1f, Category = "", Cause = "", RawSpeed = -1f };
             }
         }
     }
@@ -147,8 +149,10 @@ namespace SlowMoImpacts
                     }
                     string category = layer == 4 ? "water" : "ground";
                     // Seabed under the sea (spec S2.4a, NEW 0.3.1.1): ground below sea level is reached through water first,
-                    // so it counts as water (2e2 T7: slow motion came with Water off).
-                    if (category == "ground" && body != null && body.ocean && vessel.altitude > 0.0
+                    // so it counts as water (2e2 T7: slow motion came with Water off). CHANGED 0.3.3.1: also once the craft is
+                    // in the water (3b2 T9.1: a plane that had just hit the sea at 137 m/s got a "ground" trigger on the sea
+                    // floor with Water off, because the rule needed the craft above sea level).
+                    if (category == "ground" && body != null && body.ocean
                         && body.GetAltitude(new Vector3d(hit.point.x, hit.point.y, hit.point.z)) < 0.0)
                     {
                         category = "water";
@@ -253,6 +257,7 @@ namespace SlowMoImpacts
                     }
                     if (!Watched(other.isEVA ? "kerbals" : "craft"))
                     {
+                        Diag.Near(vessel, other, false, false, lookAhead); // diagnostics (spec S11)
                         continue;
                     }
                     Vector3 relPos = other.CoM - origin;
@@ -266,14 +271,17 @@ namespace SlowMoImpacts
                     float otherRadius = SweepRadius(other);
 
                     // f) candidate for a relative sweep: reachable within the look-ahead.
+                    bool candidate = false;
                     if (relSpeed >= relGate && relSpeed > 0.01f)
                     {
                         float gap = Mathf.Sqrt(distSq) - ownRadius - otherRadius;
                         if (gap <= relSpeed * lookAhead)
                         {
                             AddNear(other, gap, ref nearCount);
+                            candidate = true;
                         }
                     }
+                    Diag.Near(vessel, other, true, candidate, lookAhead); // diagnostics (spec S11)
 
                     // d) centre-of-mass estimate, unchanged.
                     Vector3 relVel = -ownRel;
@@ -340,6 +348,16 @@ namespace SlowMoImpacts
             float length = relSpeed * lookAhead + excess;
             bool belowFloor = relSpeed < floor;
             int n = Physics.SphereCastNonAlloc(origin, radius, dir, hits, length, SweepMask, QueryTriggerInteraction.Ignore);
+            // For the diagnostic line L41 (spec S11): the nearest hit on the other craft and what became of it.
+            int dHits = 0;
+            float dDistance = float.MaxValue;
+            Part dPart = null;
+            float dTti = -1f;
+            float dNormal = 0f;
+            float dThreshold = 0f;
+            float dDeploy = -1f;
+            string dOutcome = "miss";
+            bool diagnose = Settings.DiagnosticsOn;
             for (int i = 0; i < n; i++)
             {
                 RaycastHit hit = hits[i];
@@ -354,11 +372,23 @@ namespace SlowMoImpacts
                     continue;
                 }
                 string category = Thresholds.IsKerbal(part) ? "kerbals" : "craft";
+                float tti = Mathf.Max(0f, hit.distance - excess) / relSpeed;
+                dHits++;
+                bool dNearest = diagnose && hit.distance < dDistance;
+                if (dNearest)
+                {
+                    dDistance = hit.distance;
+                    dPart = part;
+                    dTti = tti;
+                    dNormal = 0f;
+                    dThreshold = 0f;
+                    dDeploy = -1f;
+                    dOutcome = !Watched(category) ? "watch off" : (tti > lookAhead ? "beyond" : "later");
+                }
                 if (!Watched(category))
                 {
                     continue;
                 }
-                float tti = Mathf.Max(0f, hit.distance - excess) / relSpeed;
                 if (tti > lookAhead || (!rearmWait && best.Hit && tti >= best.Tti))
                 {
                     continue;
@@ -374,6 +404,12 @@ namespace SlowMoImpacts
                 string side = ownBreak <= otherBreak ? "own" : "other";
                 float threshold = Thresholds.Trigger(breakSpeed);
                 float normalSpeed = -Vector3.Dot(relative, normal);
+                if (dNearest)
+                {
+                    dNormal = normalSpeed;
+                    dThreshold = threshold;
+                    dOutcome = belowFloor ? "below floor" : "below";
+                }
                 if (!belowFloor)
                 {
                     Near(normalSpeed, threshold);
@@ -384,6 +420,10 @@ namespace SlowMoImpacts
                             best = Make("part", tti, normalSpeed, normalSpeed, threshold, breakSpeed, side, ownPart, -1f, kind, PartName(part),
                                 go.layer, radius, category);
                         }
+                        if (dNearest)
+                        {
+                            dOutcome = "part";
+                        }
                         continue;
                     }
                 }
@@ -391,9 +431,22 @@ namespace SlowMoImpacts
                 float deployBreak = Thresholds.DeployableBreak(part);
                 if (deployBreak >= Thresholds.NoBreak || normalSpeed <= 0f)
                 {
+                    if (dNearest && normalSpeed > 0f)
+                    {
+                        dOutcome = dOutcome + ", not fragile or broken";
+                    }
+                    else if (dNearest)
+                    {
+                        dOutcome = "moving away";
+                    }
                     continue;
                 }
                 float deployThreshold = Thresholds.DeployableTrigger(deployBreak);
+                if (dNearest)
+                {
+                    dDeploy = deployThreshold;
+                    dOutcome = relSpeed >= deployThreshold ? "deployable" : "below";
+                }
                 Near(relSpeed, deployThreshold);
                 if (relSpeed >= deployThreshold && (!best.Hit || tti < best.Tti))
                 {
@@ -401,6 +454,7 @@ namespace SlowMoImpacts
                         PartName(part), go.layer, radius, category);
                 }
             }
+            Diag.Sweep(other, relSpeed, radius, length, dHits, dPart, dTti, dNormal, dThreshold, dDeploy, dOutcome);
         }
 
         // Keeps the MaxRelativeSweeps nearest candidates (smallest gap first).
@@ -570,7 +624,8 @@ namespace SlowMoImpacts
                 Layer = layer,
                 Radius = radius,
                 Category = category,
-                Cause = ""
+                Cause = "",
+                RawSpeed = -1f
             };
         }
 

@@ -67,6 +67,19 @@ namespace SlowMoImpacts
         // Parts within this many metres of the craft's furthest point towards a surface set the own break speed
         // (spec S2.2f, 11 Dec 2026). Settings-file key contactBand only.
         internal static float ContactBand = 1f;
+        // Ramp guard (spec S4.9, CHANGED 0.3.5.1, owner 19 Dec 2026): part of the mod, always on; the settings-file key rampGuard (RampGuardOn) is
+        // the escape hatch if it ever clashes with another mod. File only, no window control.
+        internal static bool RampGuardOn = true;
+        // Push limit (spec S4.10, CHANGED 0.3.5.1, owner 19 Dec 2026): a player setting, window checkbox " Limit overlap push",
+        // key pushLimit (PushLimitOn), on by default.
+        internal static bool PushLimitOn = true;
+        // Joint scale (spec S4.12, NEW 0.3.7.1, owner 19 Dec 2026): part of the mod, always on; the settings-file key jointScale
+        // (JointScaleOn) is the escape hatch should it ever clash with another mod (for example one that sets joint strengths
+        // every physics step). File only, no window control.
+        internal static bool JointScaleOn = true;
+        // NEW 0.3.8.1 (owner, 23 Dec 2026): detailed "diag:" lines in KSP.log (spec S11). Window checkbox " Diagnostics in log",
+        // key diagnostics, off by default.
+        internal static bool DiagnosticsOn = false;
 
         private static bool loaded;
 
@@ -113,6 +126,12 @@ namespace SlowMoImpacts
         internal static string TimingText
         {
             get { return "lookAhead=" + Num(LookAheadSeconds) + " autoEnd=" + AutoEnd + " after=" + Num(AutoEndSeconds); }
+        }
+
+        // "rampGuard=True pushLimit=True jointScale=True diagnostics=False" (lines L2 and L3; diagnostics= NEW 0.3.8.1).
+        internal static string GuardText
+        {
+            get { return "rampGuard=" + RampGuardOn + " pushLimit=" + PushLimitOn + " jointScale=" + JointScaleOn + " diagnostics=" + DiagnosticsOn; }
         }
 
         internal static string FormatRate(float rate)
@@ -177,6 +196,10 @@ namespace SlowMoImpacts
                         }
                         ReportMessages = ParseBool(node, "reportMessage", true);
                         ContactBand = ParseFloat(node, "contactBand", 1f, 0f, 20f);
+                        RampGuardOn = ParseBool(node, "rampGuard", true);
+                        PushLimitOn = ParseBool(node, "pushLimit", true);
+                        JointScaleOn = ParseBool(node, "jointScale", true);
+                        DiagnosticsOn = ParseBool(node, "diagnostics", false);
                         WindowX = ParseFloat(node, "windowX", -1f, -100000f, 100000f);
                         WindowY = ParseFloat(node, "windowY", -1f, -100000f, 100000f);
                     }
@@ -193,7 +216,7 @@ namespace SlowMoImpacts
             }
 
             Log.Info("settings: loaded enabled=" + Enabled + " mode=" + ModeText + " steps=" + StepsText + " source=" + source
-                + " watch=" + WatchText + " report=" + ReportMessages + " band=" + Num(ContactBand) + " " + TimingText);
+                + " watch=" + WatchText + " report=" + ReportMessages + " band=" + Num(ContactBand) + " " + TimingText + " " + GuardText);
         }
 
         internal static void Save(string why)
@@ -230,12 +253,16 @@ namespace SlowMoImpacts
                 node.AddValue("watchPartLoss", WatchPartLoss ? "True" : "False");
                 node.AddValue("reportMessage", ReportMessages ? "True" : "False");
                 node.AddValue("contactBand", Num(ContactBand));
+                node.AddValue("rampGuard", RampGuardOn ? "True" : "False");
+                node.AddValue("pushLimit", PushLimitOn ? "True" : "False");
+                node.AddValue("jointScale", JointScaleOn ? "True" : "False");
+                node.AddValue("diagnostics", DiagnosticsOn ? "True" : "False");
                 node.AddValue("windowX", WindowX.ToString("0", CultureInfo.InvariantCulture));
                 node.AddValue("windowY", WindowY.ToString("0", CultureInfo.InvariantCulture));
                 root.Save(path);
 
                 Log.Info("settings: saved (" + why + ") enabled=" + Enabled + " mode=" + ModeText + " steps=" + StepsText
-                    + " watch=" + WatchText + " report=" + ReportMessages + " " + TimingText);
+                    + " watch=" + WatchText + " report=" + ReportMessages + " " + TimingText + " " + GuardText);
             }
             catch (Exception e)
             {
