@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.10.3
+
+Bug fixes only; your settings are kept.
+
+- Fixed: an engine or another part with more than one collider could come through a very hard hit in slow motion, although the same hit destroys it at normal speed.
+- Fixed: after slow motion ended by itself, exploding wreckage could keep the mod waiting so long that it missed the next impacts.
+- Fixed: "Before impact" could start while driving on or off a slope such as the runway edge.
+- The impact report names your part, with what it hit or why it was lost in parentheses at the end of the line (hit, water, G-force, pressure, overheating, broken joint or gear).
+- With Water on, a part destroyed by the water now starts slow motion, also in a fast, shallow skim.
+- No impact report any more when nothing broke and you ended slow motion yourself.
+- Fixed: "Real time" in the report counted pauses.
+- Fixed: "Hardest hit" could show an impossibly high speed from landing gear.
+- KSP's warp message shows the true speed (0.25x and 0.05x, no longer "0.3x" and "0.1x").
+- Slow motion no longer lingers over a wreck that has stopped: small bumps and rattles do not keep it going, and it ends once every piece of the crash has been moving slower than 1 m/s for about 6 seconds.
+- Fixed: when your craft was completely destroyed, slow motion did not end by itself, and the impact report only came when you left the flight.
+- Fixed: the impact report left out the part that hit first, and the kerbal in it. It also counts landing gear that breaks at the same moment as another part.
+- Fixed: pausing while the game returns to normal speed could let the game run on behind the pause menu. The same went for switching the mod off during a pause.
+- Fixed: a warp key pressed while the game returns to normal speed is now respected.
+- Fixed: a needless second report could appear when you left the flight.
+- "Before impact" can no longer overlook the ground with very large craft.
+- The settings window stays at the edge of the screen when it was dragged over it, instead of jumping to the middle.
+- Errors in KSP.log now come with full details, for better bug reports.
+- The snail button keeps the pin and scene settings you gave it in Adjustable Mod Panel.
+- The settings file now explains the settings that the window does not show. One of them, hullDamage, switches the handling of those parts off.
+- For modders: the source code is simplified and commented throughout. Start with `src/SlowMoController.cs`.
+
 ## 0.3.8.1
 
 - "At contact" is now called "At impact". Your settings are kept.

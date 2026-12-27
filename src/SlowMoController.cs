@@ -1,124 +1,253 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Reflection;
 using UnityEngine;
+
+// START HERE: HOW THE MOD WORKS
+// =============================
+//
+// Slow-motion Impacts slows the game down when the craft you fly hits something hard, or is about to. SlowMoController, below, is the centre of
+// the mod: KSP creates one at the start of every flight scene, Unity calls its Update and FixedUpdate, and it calls everything else.
+//
+// The life of one crash
+//   1. Armed.     FixedUpdate checks on every physics step whether the mod may trigger at all (IsArmed): the mod is on, the craft has
+//                 settled after loading, the game is not paused or in time warp.
+//   2. Impact.    Something finds an impact and describes it in an ImpactEvent:
+//                   - a prediction                           ImpactPredictor, called from FixedUpdate (mode "Before impact" only)
+//                   - a contact                              ContactSensor on every part, calls OnContact
+//                   - KSP saying that a part has crashed     OnCrash and OnCollision
+//                   - a fall into the water                  CheckSplash
+//                   - the loss of a part                     PartLost (Watch button "Part loss")
+//                 Thresholds decides which speeds are worth it: 80 percent of the speed that breaks a part.
+//   3. Trigger.   Every impact ends up in Trigger, which starts a slow-motion session: WarpControl ramps the game speed down, and RampGuard,
+//                 PushLimit and JointScale keep the short physics steps from breaking the craft by themselves.
+//   4. Session.   WatchSession keeps looking for danger. When there has been none for a game second, or when every piece of the crash has
+//                 been at rest for a few real seconds, WarpControl eases the speed back to normal. The player can end it at any time by
+//                 going back to 1x.
+//   5. Re-arming. After a session the mod waits until the danger is over, so the same crash does not trigger again and again.
+//   6. Report.    ReportTracker keeps the ImpactReport of the crash open until the pieces have come to rest, then posts it.
+//
+// The files
+//   SlowMoController   this file: decides when things happen
+//   ContactSensor      passes Unity's contacts of one part to the controller
+//   ImpactPredictor    looks ahead; also defines ImpactEvent, the description of an impact
+//   CraftShape         rough shape of the craft, for the prediction
+//   Thresholds         which speeds break something
+//   GearDamage         reads the damage of landing gear and wheels
+//   WarpControl        changes the game speed
+//   RampGuard, PushLimit, JointScale    three protections against break-ups that slow motion itself would cause
+//   ReportTracker, ImpactReport         the report of a crash
+//   Settings, SettingsWindow            the settings, their file and their window
+//   LauncherButton     the toolbar button and its tooltip
+//   Diag, Log, Fmt     diagnostic log lines, ordinary log lines, number formats
+//   KspHelpers         small questions about KSP objects, and the Unity layer numbers
+//   Startup            runs once at game start and loads the settings
+//
+// Words used in the comments
+//   vessel, craft      the same thing: KSP's class is Vessel. A kerbal on EVA (outside a craft) and a piece of wreckage are vessels too.
+//   active craft       the vessel the player flies
+//   physics step       Unity calculates physics in steps of 0.02 game seconds and calls FixedUpdate for each. KSP shortens the step in slow
+//                      motion: at 0.05x it is 0.001 s. Update is called once per picture on the screen instead.
+//   game / real time   Time.time runs with the game speed; Time.realtimeSinceStartup is the clock on your wall
+//   on rails, packed   KSP moves vessels without physics during time warp and while loading; nothing can collide then
+//   flightID           a number KSP gives every part at launch; it stays the same when a craft breaks into several vessels
+//   session            one stretch of slow motion
+//   m/s, t             speeds are in metres per second, masses in tonnes (KSP's unit)
+//
+// A rule for changes: an exception in a method that Unity or KSP calls would disturb the game or other mods. Every such method that can fail
+// therefore catches everything and logs it with Log.Error.
 
 namespace SlowMoImpacts
 {
-    // Flight-scene controller (spec S2 to S6, version 0.3.7.1): owns the toolbar button, the settings window, the contact sensors,
-    // the arming rules, the slow-motion session, the part-loss trigger and the impact report. One instance per flight scene.
+    /// <summary>
+    /// The centre of the mod; see the overview above. The KSPAddon attribute makes KSP create one at the start of every flight
+    /// scene ("false" means every time, not only once). It is destroyed when the scene ends, and with it everything it owns.
+    /// </summary>
     [KSPAddon(KSPAddon.Startup.Flight, false)]
     public class SlowMoController : MonoBehaviour
     {
-        internal static SlowMoController Instance;
+        /// <summary>The controller of the current flight scene, or null. The contact sensors and the window use it.</summary>
+        internal static SlowMoController Instance { get; private set; }
 
-        // Re-arm (spec S5.2, CHANGED 0.3.1.1, owner 12 Dec 2026): during the wait a new hit starts slow motion at once only when
-        // it is at least BypassLast times the speed of the last trigger AND the player did not end the last session himself.
-        // K from 2e2: the old second rule (2 x its own threshold) was true in almost every crash, so "/" or "x" was undone
-        // within half a second, again and again (44 bypasses). Every session end the player makes (back to 1x, time warp,
-        // another warp set) now waits for the plain re-arm rule.
-        internal const float BypassLast = 1.5f;
+        /// <summary>
+        /// While the mod waits to re-arm, a hit this many times as fast as the one that started the last session starts a new one
+        /// at once: first a wing tip touched, for example, and now comes the ground.
+        /// </summary>
+        private const float HarderHit = 1.5f;
 
-        // Report merge (spec S6.5, NEW 0.3.3.1, owner 16 Dec 2026, after 3b2 T10 gave two reports for one crash): after the
-        // re-arm the incident's report stays open at least this many REAL seconds; a new session of the same craft or of a remnant
-        // of it in that time is added to the report. CHANGED 0.3.4.1 (owner 18 Dec 2026, after 3c2 T5: a remnant glided on for 26
-        // to 40 real s, so every remnant run gave two reports): after ReportMergeSeconds the report waits until every loaded
-        // piece of the incident moves slower than RestSpeed, at most ReportMaxPendingSeconds in all.
-        // CHANGED 0.3.7.1 (owner 19 Dec 2026, after 3f2 T8 drop 1: a piece kept moving for 55 real s, so the report came only at
-        // the revert): at most 20 real s instead of 60, and the pieces still moving are named in the log (line L43).
-        internal const float ReportMergeSeconds = 5f;
-        internal const float ReportMaxPendingSeconds = 20f;
-        private const int MaxMovingNames = 4;          // pieces named on the "report: rest cap reached" and "still moving" lines
-        internal const float RestSpeed = 1f;          // m/s, surface speed
-        private const float RestCheckEvery = 0.25f;   // real seconds
+        /// <summary>
+        /// During a session, slow motion also ends when every piece of the crash has been at rest and nothing has happened for this
+        /// many real seconds. Waiting for a game second alone would take 20 real seconds at 0.05x, with nothing left to see.
+        /// </summary>
+        private const float RestEndSeconds = 6f;
 
-        // Contact speed bound (spec S2.3e, NEW 0.3.7.1, owner 19 Dec 2026 after 3f2 T6: "fix the report as well"). K from 3f2: contacts
-        // of the rover's LT-1 landing struts reported 61 to 210 m/s while the rover moved at 8 to 50 m/s and turned at 1 to 9 rad/s;
-        // three of them bypassed the re-arm wait and one became the report's "Hardest hit: 206 m/s". A contact's speed is limited to
-        // BoundFactor x (the two craft's relative surface speed + each craft's turn rate x half its size) + BoundMargin.
-        internal const float BoundFactor = 1f;
-        internal const float BoundMargin = 10f;       // m/s; also covers a step of gravity and the craft's speed being a step old
+        /// <summary>Real seconds between two checks during a session whether the pieces still move.</summary>
+        private const float RestLookEvery = 0.25f;
 
-        private LauncherButton button;
-        private SettingsWindow window;
+        /// <summary>
+        /// Added to the highest contact speed that seems possible, in m/s. The speeds it is worked out from are one physics step
+        /// old.
+        /// </summary>
+        private const float BoundMargin = 10f;
 
-        private Vessel watched;              // the active vessel the sensors and arming refer to
-        private float offRailsSince;         // real time when the watched vessel was last loaded, unpacked or switched to
-        private float sceneStart;
-        private bool sceneEnding;
-        private bool armedLogged;
-        private bool rearmPending;           // after a session: wait until the danger has been gone for a while (spec S5.2)
-        private float lastConditionTime = -1000f;
-        private float sessionEndTime = -1000f;
-        private float lastTriggerSpeed;      // compared speed of the last trigger that started a session
-        private bool endedByPlayer;          // the last session was ended by the player (no bypass during this wait)
-        private float sessionDangerTime;     // game time (Time.time) of the last danger during the session (auto-end, spec S4.7)
-        private bool prevSplashed;
-        private double prevVerticalSpeed;
-        private float nextSensorSync;
-        private bool warningRefreshed;
-        private string thresholdLogged = "";  // last "threshold:" line text, so it is logged only when it changes
-        private Vessel evaLogged;            // the EVA kerbal whose "eva:" line was logged
-        private string warpLogged = "";      // last "warp:" line text (NEW 0.3.2.1), so a repeat is not logged
-        // One-time first-flight message (spec S6.7, NEW 0.3.2.1): shown this many real seconds after the flight scene starts.
+        /// <summary>Real seconds between two searches for parts without a contact sensor.</summary>
+        private const float SensorEvery = 0.5f;
+
+        /// <summary>
+        /// The message of the first flight comes this many real seconds after the scene start, when the player can read it.
+        /// </summary>
         private const float WelcomeDelay = 6f;
 
-        private ImpactReport report;         // the incident's record (spec S6.5): from the first session until its pieces rest
-                                             // after the re-arm; else null
-        private float reportPendingSince = -1f; // real time of the re-arm that started the pending time (spec S6.5); -1 = none
-        private float nextRestCheck;
-        private bool wasRamping;              // for the "diag: spin at=ramp done" line (diagnostics)
+        /// <summary>
+        /// KSP sets up its warp warning during the first moments of the scene; the mod's choice is applied again after this many
+        /// real seconds.
+        /// </summary>
+        private const float WarningDelay = 5f;
 
-        // Parts of the watched craft that died in the last moments (NEW 0.3.4.1, spec S2.3d): KSP's crash event comes after
-        // Part.Die, when the part may already have left the craft. flightID -> real time of onPartWillDie.
-        private readonly Dictionary<uint, float> diedOnWatched = new Dictionary<uint, float>();
-        private const float DiedWindow = 0.5f;
+        // ----- Things the controller owns -----
 
-        // Landing gear damage (spec S2.8): ModuleWheelDamage's public field isDamaged, read by name (the second and last
-        // reflection in the plugin, spec S7.1).
-        private readonly List<PartModule> gearModules = new List<PartModule>();
-        private readonly List<bool> gearWasDamaged = new List<bool>();
-        private Vessel gearVessel;
-        private int gearPartCount = -1;
-        private static FieldInfo gearField;
-        private static Type gearFieldType;
-        private static bool gearFieldMissingLogged;
+        /// <summary>The toolbar button.</summary>
+        private LauncherButton button;
 
-        // Prediction timing (spec S9, line "perf:").
+        /// <summary>The settings window.</summary>
+        private SettingsWindow window;
+
+        /// <summary>The report of the crash that is going on.</summary>
+        private readonly ReportTracker reports = new ReportTracker();
+
+        /// <summary>Watches the active craft's landing gear.</summary>
+        private readonly GearDamage gear = new GearDamage();
+
+        // ----- The scene and the craft -----
+
+        /// <summary>Real time when the scene started.</summary>
+        private float sceneStart;
+
+        /// <summary>The scene is being left; nothing may start any more.</summary>
+        private bool sceneEnding;
+
+        /// <summary>The active craft, as of the last physics step.</summary>
+        private Vessel watched;
+
+        /// <summary>Real time when it was loaded or the player switched to it.</summary>
+        private float watchedSince;
+
+        /// <summary>It was in the water at the last physics step.</summary>
+        private bool wasSplashed;
+
+        /// <summary>Its vertical speed at the last physics step, in m/s, positive upwards.</summary>
+        private double lastVerticalSpeed;
+
+        /// <summary>Real time of the next search for parts without a sensor.</summary>
+        private float nextSensorSearch;
+
+        // ----- Sessions and re-arming -----
+
+        /// <summary>The compared speed (see ImpactEvent.Compared) of the impact that started the last session.</summary>
+        private float lastTriggerSpeed;
+
+        /// <summary>Game time of the last danger during a session; the automatic end counts from here.</summary>
+        private float sessionDanger;
+
+        /// <summary>
+        /// Real seconds of physics the current session has run. It counts physics steps, so pauses and stutters do not count.
+        /// </summary>
+        private float sessionClock;
+
+        /// <summary>The value of <see cref="sessionClock"/> at the last danger or moving piece.</summary>
+        private float quietSince;
+
+        /// <summary>The value of <see cref="sessionClock"/> from which the pieces are checked again.</summary>
+        private float nextRestLook;
+
+        /// <summary>Why KSP destroys a part, by flightID: heat, air pressure, G-force or a hit on the water.</summary>
+        private readonly Dictionary<uint, string> destroyedBy = new Dictionary<uint, string>();
+
+        /// <summary>A session has ended, and the mod waits until the danger is over.</summary>
+        private bool rearming;
+
+        /// <summary>Real time when that wait began.</summary>
+        private float rearmStart;
+
+        /// <summary>Real time of the last danger outside a session; the wait counts from here too.</summary>
+        private float lastDanger = -1000f;
+
+        /// <summary>The player ended the last session, so not even a harder hit may start a new one during this wait.</summary>
+        private bool endedByPlayer;
+
+        /// <summary>The ramp was going on at the last physics step (for the diagnostics).</summary>
+        private bool wasRamping;
+
+        // ----- Remembered so that log lines are not repeated -----
+
+        /// <summary>"arm: armed" has been written for this craft and these settings.</summary>
+        private bool armedLogged;
+
+        /// <summary>The craft of the last "threshold:" line.</summary>
+        private Vessel loggedCraft;
+
+        /// <summary>Its name then.</summary>
+        private string loggedName;
+
+        /// <summary>Its weakest part then.</summary>
+        private WeakPart loggedWeakest;
+
+        /// <summary>Its part count then.</summary>
+        private int loggedParts;
+
+        /// <summary>The kerbal of the last "eva:" line.</summary>
+        private Vessel loggedKerbal;
+
+        /// <summary>The last "warp:" line.</summary>
+        private string loggedWarp = "";
+
+        /// <summary>The warp warning has been applied for the second time.</summary>
+        private bool warningRefreshed;
+
+        // ----- Time the prediction takes, for the "perf:" line at the end of the scene, in Stopwatch ticks -----
+
+        /// <summary>All predictions together.</summary>
         private long predictTicks;
+
+        /// <summary>The slowest one.</summary>
         private long predictMaxTicks;
+
+        /// <summary>Their number.</summary>
         private int predictCalls;
 
+        // =====================================================================================================================
+        // Start and end of the scene
+        // =====================================================================================================================
+
+        /// <summary>Called by Unity when the flight scene has started.</summary>
         private void Start()
         {
             try
             {
                 Instance = this;
                 Log.ResetScene();
-                Thresholds.Clear();
                 Log.Info("scene: flight start");
-                RampGuard.Stop("scene");
-                PushLimit.Stop("scene");
-                JointScale.Stop("scene");
                 Diag.SceneStart();
-                Diag.Build();
                 sceneStart = Time.realtimeSinceStartup;
-                offRailsSince = sceneStart;
+                watchedSince = sceneStart;
 
-                window = new SettingsWindow(DescribeStatus, OnWindowSwitch);
+                window = new SettingsWindow(StatusText, OnSettingChanged);
                 button = new LauncherButton(OnButtonLeftClick, OnButtonRightClick);
                 button.Start();
 
                 GameEvents.onVesselGoOffRails.Add(OnVesselGoOffRails);
                 GameEvents.onVesselChange.Add(OnVesselChange);
-                GameEvents.onGameSceneLoadRequested.Add(OnGameSceneLoadRequested);
+                GameEvents.onGameSceneLoadRequested.Add(OnSceneLoadRequested);
                 GameEvents.onPartWillDie.Add(OnPartWillDie);
                 GameEvents.onJointBreak.Add(OnJointBreak);
-                GameEvents.onTimeWarpRateChanged.Add(OnWarpChanged);
-                GameEvents.onCrash.Add(OnCrashEvent);
-                GameEvents.onCollision.Add(OnCollisionEvent);
                 GameEvents.onPartDeCouple.Add(OnPartDeCouple);
+                GameEvents.onCrash.Add(OnCrash);
+                GameEvents.onCrashSplashdown.Add(OnCrashSplashdown);
+                GameEvents.onOverheat.Add(OnOverheat);
+                GameEvents.onOverPressure.Add(OnOverPressure);
+                GameEvents.onOverG.Add(OnOverG);
+                GameEvents.onCollision.Add(OnCollision);
+                GameEvents.onTimeWarpRateChanged.Add(OnWarpChanged);
             }
             catch (Exception e)
             {
@@ -126,20 +255,45 @@ namespace SlowMoImpacts
             }
         }
 
+        /// <summary>
+        /// KSP is about to leave the scene (also for a revert or a quickload). The session and the report end now, while the
+        /// craft and its crew still exist.
+        /// </summary>
+        private void OnSceneLoadRequested(GameScenes scene)
+        {
+            try
+            {
+                sceneEnding = true;
+                EndEverything(EndReason.Scene);
+            }
+            catch (Exception e)
+            {
+                Log.Error("SlowMoController.OnSceneLoadRequested", e);
+            }
+        }
+
+        /// <summary>
+        /// Called by Unity when the scene is gone. Event handlers must be removed, or KSP would go on calling a dead object.
+        /// </summary>
         private void OnDestroy()
         {
             try
             {
                 GameEvents.onVesselGoOffRails.Remove(OnVesselGoOffRails);
                 GameEvents.onVesselChange.Remove(OnVesselChange);
-                GameEvents.onGameSceneLoadRequested.Remove(OnGameSceneLoadRequested);
+                GameEvents.onGameSceneLoadRequested.Remove(OnSceneLoadRequested);
                 GameEvents.onPartWillDie.Remove(OnPartWillDie);
                 GameEvents.onJointBreak.Remove(OnJointBreak);
-                GameEvents.onTimeWarpRateChanged.Remove(OnWarpChanged);
-                GameEvents.onCrash.Remove(OnCrashEvent);
-                GameEvents.onCollision.Remove(OnCollisionEvent);
                 GameEvents.onPartDeCouple.Remove(OnPartDeCouple);
-                EndSession("destroy");
+                GameEvents.onCrash.Remove(OnCrash);
+                GameEvents.onCrashSplashdown.Remove(OnCrashSplashdown);
+                GameEvents.onOverheat.Remove(OnOverheat);
+                GameEvents.onOverPressure.Remove(OnOverPressure);
+                GameEvents.onOverG.Remove(OnOverG);
+                GameEvents.onCollision.Remove(OnCollision);
+                GameEvents.onTimeWarpRateChanged.Remove(OnWarpChanged);
+
+                EndEverything(EndReason.Destroyed);
                 RampGuard.Stop("scene");
                 PushLimit.Stop("scene");
                 JointScale.Stop("scene");
@@ -151,8 +305,10 @@ namespace SlowMoImpacts
                 {
                     button.Destroy();
                 }
-                LogPerf();
+                LogPerformance();
+                // These classes are static and outlive the scene.
                 Thresholds.Clear();
+                ImpactPredictor.Clear();
             }
             catch (Exception e)
             {
@@ -164,138 +320,44 @@ namespace SlowMoImpacts
             }
         }
 
-        private void OnGameSceneLoadRequested(GameScenes scene)
+        /// <summary>Ends the session, if one runs, and closes the report.</summary>
+        private void EndEverything(string reason)
         {
-            try
-            {
-                sceneEnding = true;
-                EndSession("scene");
-            }
-            catch (Exception e)
-            {
-                Log.Error("SlowMoController.OnGameSceneLoadRequested", e);
-            }
+            WarpControl.End(reason);
+            reports.Close(reason);
         }
 
-        // Ends our session (if one runs) and closes the incident's report (scene change, scene end, mod switched off).
-        private void EndSession(string reason)
-        {
-            if (WarpControl.InSession)
-            {
-                WarpControl.End(reason);
-                if (report != null)
-                {
-                    report.SessionEnded(reason);
-                }
-            }
-            CloseReport(reason);
-        }
+        // =====================================================================================================================
+        // Every frame
+        // =====================================================================================================================
 
-        // closed: rearm | scene | destroy | disabled.
-        private void CloseReport(string closed)
-        {
-            if (report == null)
-            {
-                return;
-            }
-            // NEW 0.3.7.1 (line L43): a pending report closed by anything but the re-arm path names what was still moving.
-            if (reportPendingSince > 0f && closed != "rearm")
-            {
-                int moving = MovingPieces();
-                if (moving > 0)
-                {
-                    Log.Info("report: still moving at close moving=" + moving + " after=" + F1(Time.realtimeSinceStartup - reportPendingSince)
-                        + " s pieces=" + MovingNames());
-                }
-            }
-            ImpactReport r = report;
-            report = null;
-            reportPendingSince = -1f;
-            r.Close(closed);
-        }
-
-        private void OnVesselGoOffRails(Vessel vessel)
-        {
-            try
-            {
-                if (vessel != null && vessel == FlightGlobals.ActiveVessel)
-                {
-                    ResetWatch(vessel);
-                }
-            }
-            catch (Exception e)
-            {
-                Log.Error("SlowMoController.OnVesselGoOffRails", e);
-            }
-        }
-
-        private void OnVesselChange(Vessel vessel)
-        {
-            try
-            {
-                ResetWatch(vessel);
-            }
-            catch (Exception e)
-            {
-                Log.Error("SlowMoController.OnVesselChange", e);
-            }
-        }
-
-        private void ResetWatch(Vessel vessel)
-        {
-            watched = vessel;
-            offRailsSince = Time.realtimeSinceStartup;
-            armedLogged = false;
-            thresholdLogged = "";
-            nextSensorSync = 0f;
-            prevSplashed = vessel != null && vessel.Splashed;
-            prevVerticalSpeed = vessel != null ? vessel.verticalSpeed : 0.0;
-        }
-
+        /// <summary>Called by Unity once per frame, also while the game is paused.</summary>
         private void Update()
         {
             try
             {
-                string ended = WarpControl.CheckEnd();
-                if (ended.Length > 0)
+                CheckSession();
+                KspMessage.Step();
+                if (WarpControl.InSession && !KspHelpers.IsPaused && reports.Open != null)
                 {
-                    Diag.Spin(FlightGlobals.ActiveVessel, "end");
-                    if (report != null)
-                    {
-                        report.SessionEnded(ended);
-                    }
-                    if (ended == "scene")
-                    {
-                        CloseReport("scene");
-                    }
-                    // Back to 1x, time warp or another warp set: the player's own choice (spec S5.2). "auto" (the mod's own
-                    // end, S4.7) and "scene" are not.
-                    endedByPlayer = ended == "warp 1x" || ended == "rails" || ended == "set changed";
-                    BeginRearm();
+                    reports.Open.AddRealTime(Time.unscaledDeltaTime);
+                }
+                if (!WarpControl.InSession)
+                {
+                    reports.Step();
                 }
 
-                // End of the report's pending time (spec S6.5, CHANGED 0.3.4.1): no new session came and every piece rests, or the
-                // longest wait is over, so the incident is over.
-                if (report != null && reportPendingSince > 0f && !WarpControl.InSession)
-                {
-                    CheckReportRest();
-                }
-
-                WarpControl.UpdateWarningPopup(Settings.Enabled);
-                // TimeWarp copies KSP's setting into its own field in its Start; apply once more a few seconds in,
-                // in case that ran after the first apply.
-                if (!warningRefreshed && Time.realtimeSinceStartup - sceneStart > 5f)
+                if (!warningRefreshed && Time.realtimeSinceStartup - sceneStart > WarningDelay)
                 {
                     warningRefreshed = true;
                     WarpControl.ForgetWarningState();
-                    WarpControl.UpdateWarningPopup(Settings.Enabled);
                 }
+                WarpControl.UpdateWarningPopup(Settings.Enabled);
 
                 if (!Settings.WelcomeShown && Time.realtimeSinceStartup - sceneStart > WelcomeDelay)
                 {
                     ShowWelcome();
                 }
-
                 if (button != null)
                 {
                     button.SetState(Settings.Enabled, Settings.TriggerBeforeImpact);
@@ -307,52 +369,74 @@ namespace SlowMoImpacts
             }
         }
 
+        /// <summary>Notices when a session has ended, whoever ended it.</summary>
+        private void CheckSession()
+        {
+            if (!Settings.Enabled && WarpControl.InSession && !KspHelpers.IsPaused)
+            {
+                // Switched off while the game was paused: the game speed could not be changed then (see SwitchChanged).
+                EndEverything(EndReason.Disabled);
+                return;
+            }
+            bool wasEasing = WarpControl.Easing;
+            string ended = WarpControl.CheckEnd();
+            if (ended.Length > 0)
+            {
+                Diag.Spin(FlightGlobals.ActiveVessel, "end");
+                reports.SessionEnded(ended);
+                if (ended == EndReason.Scene)
+                {
+                    reports.Close(EndReason.Scene);
+                }
+                endedByPlayer = EndReason.IsPlayersChoice(ended);
+                StartRearming();
+            }
+            else if (wasEasing && !WarpControl.Easing)
+            {
+                // The player pressed a warp key during the return to normal speed. Count the time without danger anew; otherwise
+                // the return would start again at once and overrule that choice.
+                NoteSessionDanger();
+            }
+        }
+
+        // =====================================================================================================================
+        // Every physics step
+        // =====================================================================================================================
+
+        /// <summary>Called by Unity on every physics step, but not while the game is paused.</summary>
         private void FixedUpdate()
         {
             try
             {
-                // Ramp into the slowest step, one step of WarpControl.RampFactor per physics step (spec S4.1a).
+                // The order matters: the ramp sets the length of the physics step, and the protections adapt to it.
                 WarpControl.Ramp();
-                // Ramp guard (spec S4.9, NEW 0.3.3.1): holds KSP's collision-damage pause through the ramp of a predicted start.
                 RampGuard.Step();
-                // (The own-pieces guard of the 0.3.5.1 test build, spec S4.11, was removed in 0.3.6.1: no effect in 3e2.)
-                // Push limit (spec S4.10, NEW 0.3.4.1): a gentler push apart for every loaded body during the session.
                 PushLimit.Step();
-                // Joint scale (spec S4.12, NEW 0.3.7.1): joints as strong, for the shorter step, as at normal speed; runs on after the
-                // session until the step is normal again.
                 JointScale.Step();
-                bool ramping = WarpControl.Ramping;
-                if (wasRamping && !ramping && WarpControl.InSession)
+                if (wasRamping && !WarpControl.Ramping && WarpControl.InSession)
                 {
                     Diag.Spin(FlightGlobals.ActiveVessel, "ramp done");
                 }
-                wasRamping = ramping;
+                wasRamping = WarpControl.Ramping;
 
                 Vessel vessel = FlightGlobals.ActiveVessel;
                 if (vessel != watched)
                 {
-                    ResetWatch(vessel);
+                    WatchCraft(vessel);
                 }
-                if (vessel == null)
+                bool hasCraft = KspHelpers.HasParts(vessel);
+                float splashSpeed = hasCraft ? SplashSpeed(vessel) : 0f;
+                if (!Settings.Enabled || sceneEnding)
                 {
                     return;
                 }
-
-                bool splashed = vessel.Splashed;
-                double vs = vessel.verticalSpeed;
-                bool splashNow = splashed && !prevSplashed;
-                double descentBefore = -prevVerticalSpeed;
-                prevSplashed = splashed;
-                prevVerticalSpeed = vs;
-
-                if (!Settings.Enabled)
+                if (hasCraft)
                 {
-                    return;
+                    CheckGear(vessel);
                 }
 
-                // Gear damage counts as a lost part (trigger when not in a session, report during one).
-                PollGear(vessel);
-
+                // These two must go on when the craft is completely destroyed: slow motion has to end, and the report has to
+                // come.
                 if (WarpControl.InSession)
                 {
                     if (Settings.AutoEnd)
@@ -361,74 +445,38 @@ namespace SlowMoImpacts
                     }
                     return;
                 }
+                CheckRearmed();
 
-                SyncSensors(vessel);
-                // The craft's shape, a few parts per step (spec S2.2f).
+                if (!hasCraft)
+                {
+                    return;
+                }
+                AddSensors(vessel);
                 if (!vessel.packed)
                 {
                     ImpactPredictor.Shape.Step(vessel);
                 }
-
-                if (!BasicArmed(vessel))
+                if (!IsArmed(vessel))
                 {
                     return;
                 }
-                UpdateRearm();
-                CraftInfo own = Thresholds.Info(vessel);
-                LogThreshold(vessel, own);
+                LogArmed(vessel);
+                LogThreshold(vessel, Thresholds.Info(vessel));
 
-                // Contact with water (spec S2.3b): KSP may judge splashdowns outside Unity's collision messages,
-                // so a change to "splashed" while descending counts as a contact. Own side only (spec S2.2).
-                if (splashNow && Settings.WatchWater)
+                if (splashSpeed > 0f && CheckSplash(vessel, splashSpeed))
                 {
-                    Vector3 up = vessel.mainBody != null
-                        ? (vessel.CoM - ImpactPredictor.ToV3(vessel.mainBody.position)).normalized : Vector3.up;
-                    string ownPart;
-                    float ownTolerance = ImpactPredictor.OwnTolerance(vessel, -up, own, out ownPart);
-                    float splashThreshold = Thresholds.Trigger(ownTolerance);
-                    float descent = (float)descentBefore;
-                    if (descent >= splashThreshold)
-                    {
-                        ImpactEvent splash = ImpactEvent.None;
-                        splash.Hit = true;
-                        splash.Predicted = false;
-                        splash.Source = "splash";
-                        splash.Speed = descent;
-                        splash.NormalSpeed = descent;
-                        splash.Threshold = splashThreshold;
-                        splash.BreakSpeed = ownTolerance;
-                        splash.Side = "own";
-                        splash.OwnPart = ownPart;
-                        splash.What = "water";
-                        splash.Layer = 4;
-                        splash.Category = "water";
-                        Condition(splash, ownPart, vessel);
-                        return;
-                    }
-                    if (rearmPending && descent >= ImpactPredictor.NearFactor * splashThreshold)
-                    {
-                        NoteDanger();
-                    }
+                    return;
                 }
-
                 if (Settings.TriggerBeforeImpact)
                 {
-                    long t0 = Stopwatch.GetTimestamp();
-                    ImpactEvent prediction = ImpactPredictor.Predict(vessel, Settings.LookAheadSeconds, rearmPending);
-                    long dt = Stopwatch.GetTimestamp() - t0;
-                    predictTicks += dt;
-                    predictCalls++;
-                    if (dt > predictMaxTicks)
-                    {
-                        predictMaxTicks = dt;
-                    }
-                    if (rearmPending && ImpactPredictor.NearRatio >= ImpactPredictor.NearFactor)
+                    ImpactEvent ahead = Predict(vessel, rearming);
+                    if (rearming && ImpactPredictor.DangerAhead)
                     {
                         NoteDanger();
                     }
-                    if (prediction.Hit)
+                    if (ahead.Hit)
                     {
-                        Condition(prediction, prediction.OwnPart, vessel);
+                        Trigger(ahead, vessel);
                     }
                 }
             }
@@ -438,150 +486,308 @@ namespace SlowMoImpacts
             }
         }
 
-        // Called by ContactSensor (spec S2.3).
+        /// <summary>Runs the prediction and measures how long it takes.</summary>
+        private ImpactEvent Predict(Vessel vessel, bool wantNearMisses)
+        {
+            long started = Stopwatch.GetTimestamp();
+            ImpactEvent ahead = ImpactPredictor.Predict(vessel, Settings.LookAheadSeconds, wantNearMisses);
+            long ticks = Stopwatch.GetTimestamp() - started;
+            predictTicks += ticks;
+            predictMaxTicks = Math.Max(predictMaxTicks, ticks);
+            predictCalls++;
+            return ahead;
+        }
+
+        /// <summary>
+        /// During a session: looks for danger and starts the return to normal speed when there has been none for a while. Danger
+        /// is a hit ahead, even one too slow to break anything. Hard enough contacts and lost parts also count, see OnContact,
+        /// PartLost and CrashEvent.
+        ///
+        /// The return starts after <see cref="Settings.AutoEndSeconds"/> game seconds without danger, or sooner when every piece of
+        /// the crash has been at rest, without danger, for <see cref="RestEndSeconds"/> real seconds.
+        /// </summary>
+        /// <param name="vessel">The active craft; null, or without parts, when it has been destroyed.</param>
+        private void WatchSession(Vessel vessel)
+        {
+            if (WarpControl.Easing)
+            {
+                return;
+            }
+            // A step is 0.02 game seconds times the game speed, so this is the real time the step stands for.
+            if (Time.timeScale > 0f)
+            {
+                sessionClock += Time.fixedDeltaTime / Time.timeScale;
+            }
+            if (KspHelpers.HasParts(vessel) && !vessel.packed)
+            {
+                ImpactPredictor.Shape.Step(vessel);
+                if (Predict(vessel, true).Hit || ImpactPredictor.DangerAhead)
+                {
+                    NoteSessionDanger();
+                }
+            }
+            if (sessionClock >= nextRestLook)
+            {
+                nextRestLook = sessionClock + RestLookEvery;
+                if (!reports.PiecesAtRest)
+                {
+                    quietSince = sessionClock;
+                }
+            }
+            if (WarpControl.Ramping)
+            {
+                return;
+            }
+            bool atRest = sessionClock - quietSince >= RestEndSeconds;
+            if (atRest || Time.time - sessionDanger >= Settings.AutoEndSeconds)
+            {
+                WarpControl.StartEase();
+                if (atRest && WarpControl.Easing)
+                {
+                    Log.Info("session: pieces at rest for " + Fmt.F1(sessionClock - quietSince) + " s");
+                }
+            }
+        }
+
+        /// <summary>Something is still happening in the crash: both ways of ending the session count anew from now.</summary>
+        private void NoteSessionDanger()
+        {
+            sessionDanger = Time.time;
+            quietSince = sessionClock;
+        }
+
+        // ----- Following the active craft -----
+
+        /// <summary>A vessel was loaded and now has physics.</summary>
+        private void OnVesselGoOffRails(Vessel vessel)
+        {
+            try
+            {
+                if (vessel != null && vessel == FlightGlobals.ActiveVessel)
+                {
+                    WatchCraft(vessel);
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Error("SlowMoController.OnVesselGoOffRails", e);
+            }
+        }
+
+        /// <summary>The player switched to another vessel.</summary>
+        private void OnVesselChange(Vessel vessel)
+        {
+            try
+            {
+                WatchCraft(vessel);
+            }
+            catch (Exception e)
+            {
+                Log.Error("SlowMoController.OnVesselChange", e);
+            }
+        }
+
+        /// <summary>Starts to watch a craft. It may not trigger for the first few seconds, while it settles.</summary>
+        private void WatchCraft(Vessel vessel)
+        {
+            watched = vessel;
+            watchedSince = Time.realtimeSinceStartup;
+            nextSensorSearch = 0f;
+            wasSplashed = vessel != null && vessel.Splashed;
+            lastVerticalSpeed = vessel != null ? vessel.verticalSpeed : 0.0;
+            armedLogged = false;
+            loggedCraft = null;
+        }
+
+        /// <summary>
+        /// Puts a contact sensor on every part of the craft that has none. Parts that leave the craft keep theirs; OnContact
+        /// ignores them, unless they belong to a crash that is going on.
+        /// </summary>
+        private void AddSensors(Vessel vessel)
+        {
+            if (Time.realtimeSinceStartup < nextSensorSearch)
+            {
+                return;
+            }
+            nextSensorSearch = Time.realtimeSinceStartup + SensorEvery;
+            int added = 0;
+            for (int i = 0; i < vessel.parts.Count; i++)
+            {
+                if (ContactSensor.AddTo(vessel.parts[i]))
+                {
+                    added++;
+                }
+            }
+            if (added > 0)
+            {
+                Log.Info("sensors: vessel=" + vessel.vesselName + " added=" + added + " total=" + vessel.parts.Count);
+            }
+        }
+
+        // =====================================================================================================================
+        // Armed or not
+        // =====================================================================================================================
+
+        /// <summary>Whether an impact of this craft may start slow motion now.</summary>
+        private bool IsArmed(Vessel vessel)
+        {
+            if (!HighLogic.LoadedSceneIsFlight || sceneEnding || vessel == null || vessel.packed)
+            {
+                return false;
+            }
+            if (!KspHelpers.HasParts(vessel) && !reports.AnyJustDied)
+            {
+                return false; // nothing left of it. (When its last part exploded only now, that is worth watching.)
+            }
+            if (vessel.isEVA && !Settings.WatchKerbals)
+            {
+                return false;
+            }
+            if (Time.timeScale <= 0f || TimeWarp.fetch == null || KspHelpers.IsRailsWarp(TimeWarp.fetch))
+            {
+                return false;
+            }
+            if (Time.realtimeSinceStartup - watchedSince < Settings.ArmDelaySeconds)
+            {
+                return false;
+            }
+            return vessel.IgnoreCollisionsFrames <= 0; // while this counter runs, KSP ignores collisions itself
+        }
+
+        /// <summary>
+        /// Nothing can trigger for the player's craft at the moment, for a reason that lasts: no craft, time warp, or a kerbal on
+        /// EVA while the Kerbals button is off. The window then says "Paused".
+        /// </summary>
+        private static bool IsIdle()
+        {
+            Vessel vessel = FlightGlobals.ActiveVessel;
+            return vessel == null || vessel.packed || KspHelpers.IsRailsWarp(TimeWarp.fetch) || (vessel.isEVA && !Settings.WatchKerbals);
+        }
+
+        /// <summary>After a session: start waiting until the danger is over.</summary>
+        private void StartRearming()
+        {
+            rearming = true;
+            rearmStart = Time.realtimeSinceStartup;
+            Log.Info("arm: rearm wait " + Fmt.F1(RearmSeconds) + " s");
+        }
+
+        /// <summary>Real seconds without danger that end the wait.</summary>
+        private static float RearmSeconds
+        {
+            get { return Settings.TriggerBeforeImpact ? Settings.RearmPredictSeconds : Settings.RearmContactSeconds; }
+        }
+
+        /// <summary>
+        /// Danger outside a session. While the mod is re-arming after the player ended slow motion, the wait starts again.
+        /// </summary>
+        private void NoteDanger()
+        {
+            lastDanger = Time.realtimeSinceStartup;
+        }
+
+        /// <summary>
+        /// Ends the wait after <see cref="RearmSeconds"/>. After the automatic end, what still happens does not make it longer:
+        /// wreckage can go on exploding for a long time, and the next hard hit should be seen in slow motion. When the player has
+        /// ended slow motion, the wait lasts until there has been no danger for that long.
+        /// </summary>
+        private void CheckRearmed()
+        {
+            float now = Time.realtimeSinceStartup;
+            if (rearming && now - rearmStart >= RearmSeconds && (!endedByPlayer || now - lastDanger >= RearmSeconds))
+            {
+                rearming = false;
+                Log.Info("arm: re-armed");
+                reports.Rearmed();
+            }
+        }
+
+        // =====================================================================================================================
+        // Finding impacts
+        // =====================================================================================================================
+
+        /// <summary>
+        /// A part has touched something. Called by <see cref="ContactSensor"/>, also for parts of other craft.
+        /// </summary>
+        /// <param name="part">The part with the sensor.</param>
+        /// <param name="collision">Unity's description of the contact.</param>
         internal void OnContact(Part part, Collision collision)
         {
             try
             {
-                if (!Settings.Enabled || part == null || collision == null)
-                {
-                    return;
-                }
                 Collider other = collision.collider;
-                if (other == null)
+                if (!Settings.Enabled || sceneEnding || other == null)
                 {
                     return;
                 }
                 Part otherPart = FlightGlobals.GetPartUpwardsCached(other.gameObject);
-                // NEW 0.3.7.1 (spec S2.3e): Unity's relative speed, limited to what the two craft's motion allows.
                 float raw = collision.relativeVelocity.magnitude;
                 float bound = ContactBound(part, otherPart);
-                float hitSpeed = Mathf.Min(raw, bound);
+                float speed = Mathf.Min(raw, bound);
+                Diag.Contact(part, collision, reports.Owns(otherPart), reports.Open != null, bound);
+                bool passed = SecondaryHit.Pass(part, otherPart, collision, bound);
 
-                // Diagnostics (spec S11): every contact while an incident is open, and (NEW 0.3.4.1) the active craft's
-                // contacts outside an incident.
-                Diag.Contact(part, collision, report != null && report.Owns(otherPart), report != null, bound);
-
-                // During a session: only remember the strongest contact of the craft's parts (spec S6.5).
+                // For the report: contacts of the crashed craft's parts with anything that is not a piece of the same craft.
+                bool ofThisCrash = reports.Owns(part) && !reports.Owns(otherPart);
+                // "Hardest hit" counts only contacts that can damage: others report speeds that nothing bears out.
+                if (ofThisCrash && !SecondaryHit.IsWheel(part) && (passed || SecondaryHit.KspHandles(part, collision.contacts)))
+                {
+                    reports.Open.Contact(speed, otherPart, other.gameObject);
+                }
+                bool tooSlow = speed < ImpactPredictor.NearFactor * Thresholds.LowestFloor;
                 if (WarpControl.InSession)
                 {
-                    if (report != null && report.Owns(part) && !report.Owns(otherPart))
+                    // Wreckage that only rattles or slides must not keep slow motion going, so a contact counts from half the speed
+                    // that would start it.
+                    if (ofThisCrash && !tooSlow && IsNearTrigger(speed, part, otherPart, collision))
                     {
-                        float hit = hitSpeed;
-                        report.Contact(hit, otherPart != null ? ImpactPredictor.PartTitle(otherPart)
-                            : ImpactReport.Surface(other.gameObject.name, other.gameObject.layer == 4));
-                        if (hit >= ImpactPredictor.NearFactor * Thresholds.LowestFloor)
-                        {
-                            sessionDangerTime = Time.time; // the crash goes on: no auto-end yet (spec S4.7)
-                        }
+                        NoteSessionDanger(); // the crash goes on
                     }
                     return;
                 }
 
-                // During the re-arm wait the open incident keeps its strongest contact too (spec S6.5, 0.3.1.1).
-                if (report != null && report.Owns(part) && !report.Owns(otherPart))
-                {
-                    report.Contact(hitSpeed, otherPart != null ? ImpactPredictor.PartTitle(otherPart)
-                        : ImpactReport.Surface(other.gameObject.name, other.gameObject.layer == 4));
-                }
-
+                // Can it start slow motion?
                 Vessel vessel = FlightGlobals.ActiveVessel;
-                if (vessel == null || part.vessel != vessel || !BasicArmed(vessel))
+                if (tooSlow || part.vessel != vessel || !IsArmed(vessel))
                 {
                     return;
                 }
                 if (otherPart != null && otherPart.vessel == vessel)
                 {
-                    return;
+                    return; // the craft's own parts
                 }
-                if (IsClamp(part) || IsClamp(otherPart))
+                if (IsLaunchClamp(part) || IsLaunchClamp(otherPart))
                 {
                     return;
                 }
-                int layer = other.gameObject.layer;
-                string category = otherPart != null ? (Thresholds.IsKerbal(otherPart) ? "kerbals" : "craft") : (layer == 4 ? "water" : "ground");
-                if (!ImpactPredictor.Watched(category))
+                string category = otherPart != null
+                    ? (KspHelpers.IsKerbal(otherPart) ? HitCategory.Kerbals : HitCategory.Craft)
+                    : (other.gameObject.layer == Layers.Water ? HitCategory.Water : HitCategory.Ground);
+                if (!HitCategory.IsWatched(category))
                 {
                     return;
                 }
-                ContactPoint[] contacts = collision.contacts;
-                if (contacts == null || contacts.Length == 0)
+                ContactPoint[] points = collision.contacts;
+                if (points == null || points.Length == 0)
                 {
                     return;
-                }
-                // KSP's own rule (spec S2.2, Part.HandleCollision): the relative speed, not only its normal part; CHANGED 0.3.7.1:
-                // within the bound of spec S2.3e.
-                float speed = hitSpeed;
-                if (speed < Thresholds.LowestFloor * ImpactPredictor.NearFactor)
-                {
-                    return;
-                }
-                Collider thisCollider = contacts[0].thisCollider;
-                Collider otherCollider = contacts[0].otherCollider;
-                if (otherCollider == null)
-                {
-                    otherCollider = other;
                 }
 
-                // Own side: KSP skips the contact for this part when it is on its wheel collider.
-                float ownBreak = float.MaxValue;
-                if (thisCollider == null || !thisCollider.CompareTag(Thresholds.WheelTag))
+                ImpactEvent hit = ImpactEvent.None;
+                hit.Hit = true;
+                hit.Category = category;
+                hit.Speed = speed;
+                hit.RawSpeed = raw;
+                hit.NormalSpeed = Mathf.Min(speed, Mathf.Abs(Vector3.Dot(collision.relativeVelocity, points[0].normal)));
+                hit.OwnPart = KspHelpers.PartName(part);
+                hit.OwnTitle = KspHelpers.PartTitle(part);
+                hit.What = otherPart != null ? KspHelpers.PartName(otherPart) : other.gameObject.name;
+                hit.WhatTitle = KspHelpers.PartTitle(otherPart);
+                hit.Layer = other.gameObject.layer;
+                if (IsHardEnough(ref hit, part, otherPart, points[0], other))
                 {
-                    Rigidbody otherBody = other.attachedRigidbody;
-                    ownBreak = Thresholds.BreakSpeed(Thresholds.PartTolerance(part), otherBody != null ? otherBody.mass : 0f);
+                    Trigger(hit, vessel);
                 }
-                // Other side, when it is a part of another craft or a kerbal.
-                float otherBreak = float.MaxValue;
-                if (otherPart != null && !otherCollider.CompareTag(Thresholds.WheelTag))
-                {
-                    Rigidbody ownBody = thisCollider != null ? thisCollider.attachedRigidbody : null;
-                    float ownMass = ownBody != null ? ownBody.mass : Thresholds.BodyMass(part);
-                    otherBreak = Thresholds.BreakSpeed(Thresholds.PartTolerance(otherPart), ownMass);
-                }
-                float breakSpeed = Mathf.Min(ownBreak, otherBreak);
-                string source = "collision";
-                string side = ownBreak <= otherBreak ? "own" : "other";
-                float threshold = breakSpeed < float.MaxValue ? Thresholds.Trigger(breakSpeed) : float.MaxValue;
-                if (speed < threshold)
-                {
-                    // Fragile deployable parts on either side (spec S2.6): KSP compares the same full relative speed.
-                    float deployOwn = Thresholds.DeployableBreak(part);
-                    float deployOther = otherPart != null ? Thresholds.DeployableBreak(otherPart) : Thresholds.NoBreak;
-                    float deployBreak = Mathf.Min(deployOwn, deployOther);
-                    float deployThreshold = deployBreak < Thresholds.NoBreak ? Thresholds.DeployableTrigger(deployBreak) : float.MaxValue;
-                    if (speed < deployThreshold)
-                    {
-                        // Below every threshold. During the re-arm wait a contact at half its threshold or more still counts as
-                        // danger (spec S5.2).
-                        float lower = Mathf.Min(threshold, deployThreshold);
-                        if (rearmPending && lower < float.MaxValue && speed >= ImpactPredictor.NearFactor * lower)
-                        {
-                            NoteDanger();
-                        }
-                        return;
-                    }
-                    source = "deployable";
-                    side = deployOwn <= deployOther ? "own" : "other";
-                    threshold = deployThreshold;
-                    breakSpeed = deployBreak;
-                }
-                float normalSpeed = Mathf.Min(speed, Mathf.Abs(Vector3.Dot(collision.relativeVelocity, contacts[0].normal)));
-                string what = otherPart != null ? ImpactPredictor.PartName(otherPart) : other.gameObject.name;
-                ImpactEvent contact = ImpactEvent.None;
-                contact.Hit = true;
-                contact.Predicted = false;
-                contact.Source = source;
-                contact.Speed = speed;
-                contact.RawSpeed = raw;
-                contact.NormalSpeed = normalSpeed;
-                contact.Threshold = threshold;
-                contact.BreakSpeed = breakSpeed;
-                contact.Side = side;
-                contact.OwnPart = ImpactPredictor.PartName(part);
-                contact.What = what;
-                contact.Layer = layer;
-                contact.Category = category;
-                Condition(contact, ImpactPredictor.PartName(part), vessel);
             }
             catch (Exception e)
             {
@@ -589,23 +795,448 @@ namespace SlowMoImpacts
             }
         }
 
-        // Part loss (spec S2.8): a part of the active craft is about to be destroyed (GameEvents.onPartWillDie, fired at the
-        // start of Part.Die while part.vessel is still set) or one of its joints broke under load (GameEvents.onJointBreak,
-        // fired by Part.OnPartJointBreak only when breakForce > 0, before the decouple). Decoupling and staging fire neither.
+        /// <summary>The speeds that matter for one contact, in m/s; <see cref="Thresholds.NoBreak"/> where nothing can break.</summary>
+        private struct ContactLimits
+        {
+            /// <summary>The speed that breaks the own part.</summary>
+            internal float OwnBreak;
+
+            /// <summary>The speed that breaks the other part.</summary>
+            internal float OtherBreak;
+
+            /// <summary>The speed that snaps off the own part's solar panel, radiator or antenna.</summary>
+            internal float OwnDeploy;
+
+            /// <summary>The same for the other part.</summary>
+            internal float OtherDeploy;
+
+            /// <summary>The speed from which the parts themselves start slow motion.</summary>
+            internal float Threshold
+            {
+                get
+                {
+                    float breakSpeed = Mathf.Min(OwnBreak, OtherBreak);
+                    return breakSpeed < Thresholds.NoBreak ? Thresholds.Trigger(breakSpeed) : Thresholds.NoBreak;
+                }
+            }
+
+            /// <summary>The speed from which a fragile deployable part starts slow motion.</summary>
+            internal float DeployThreshold
+            {
+                get
+                {
+                    float breakSpeed = Mathf.Min(OwnDeploy, OtherDeploy);
+                    return breakSpeed < Thresholds.NoBreak ? Thresholds.DeployableTrigger(breakSpeed) : Thresholds.NoBreak;
+                }
+            }
+        }
+
+        /// <summary>Works out the speeds that matter for a contact.</summary>
+        /// <param name="part">The own part.</param>
+        /// <param name="otherPart">The other part, or null for a surface.</param>
+        /// <param name="point">The first point where they touch.</param>
+        /// <param name="other">The collider that was hit.</param>
+        private static ContactLimits Limits(Part part, Part otherPart, ContactPoint point, Collider other)
+        {
+            ContactLimits limits;
+            // Normal parts. A side that touches with its wheel suspension cannot break here (KSP ignores that contact).
+            limits.OwnBreak = Thresholds.NoBreak;
+            Collider ownCollider = point.thisCollider;
+            if (ownCollider == null || !ownCollider.CompareTag(Thresholds.WheelTag))
+            {
+                Rigidbody otherBody = other.attachedRigidbody;
+                limits.OwnBreak = Thresholds.BreakSpeed(Thresholds.PartTolerance(part), otherBody != null ? otherBody.mass : 0f);
+            }
+            limits.OtherBreak = Thresholds.NoBreak;
+            Collider otherCollider = point.otherCollider != null ? point.otherCollider : other;
+            if (otherPart != null && !otherCollider.CompareTag(Thresholds.WheelTag))
+            {
+                Rigidbody ownBody = ownCollider != null ? ownCollider.attachedRigidbody : null;
+                limits.OtherBreak = Thresholds.BreakSpeed(Thresholds.PartTolerance(otherPart), ownBody != null ? ownBody.mass : Thresholds.BodyMass(part));
+            }
+            // Solar panels, radiators and antennas snap off at a much lower speed.
+            limits.OwnDeploy = Thresholds.DeployableBreak(part);
+            limits.OtherDeploy = Thresholds.DeployableBreak(otherPart);
+            return limits;
+        }
+
+        /// <summary>
+        /// The contact is at least half as fast as one that would start slow motion, so it shows that the crash is still going on.
+        /// </summary>
+        private static bool IsNearTrigger(float speed, Part part, Part otherPart, Collision collision)
+        {
+            ContactPoint[] points = collision.contacts;
+            if (points == null || points.Length == 0)
+            {
+                return false;
+            }
+            ContactLimits limits = Limits(part, otherPart, points[0], collision.collider);
+            float lower = Mathf.Min(limits.Threshold, limits.DeployThreshold);
+            return lower < Thresholds.NoBreak && speed >= ImpactPredictor.NearFactor * lower;
+        }
+
+        /// <summary>
+        /// Compares a contact with the speeds that break something on either side, and fills in the threshold, the break speed,
+        /// the side and the source.
+        /// </summary>
+        /// <param name="hit">The contact; its speed must be set.</param>
+        /// <param name="part">The own part.</param>
+        /// <param name="otherPart">The other part, or null for a surface.</param>
+        /// <param name="point">The first point where they touch.</param>
+        /// <param name="other">The collider that was hit.</param>
+        private bool IsHardEnough(ref ImpactEvent hit, Part part, Part otherPart, ContactPoint point, Collider other)
+        {
+            ContactLimits limits = Limits(part, otherPart, point, other);
+            float threshold = limits.Threshold;
+            if (hit.Speed >= threshold)
+            {
+                hit.Source = HitSource.Collision;
+                hit.Side = limits.OwnBreak <= limits.OtherBreak ? "own" : "other";
+                hit.BreakSpeed = Mathf.Min(limits.OwnBreak, limits.OtherBreak);
+                hit.Threshold = threshold;
+                return true;
+            }
+
+            float deployThreshold = limits.DeployThreshold;
+            if (hit.Speed >= deployThreshold)
+            {
+                hit.Source = HitSource.Deployable;
+                hit.Side = limits.OwnDeploy <= limits.OtherDeploy ? "own" : "other";
+                hit.BreakSpeed = Mathf.Min(limits.OwnDeploy, limits.OtherDeploy);
+                hit.Threshold = deployThreshold;
+                return true;
+            }
+
+            // Too slow to break anything, but while the mod is re-arming a near miss shows that the crash is not over.
+            float lower = Mathf.Min(threshold, deployThreshold);
+            if (rearming && lower < Thresholds.NoBreak && hit.Speed >= ImpactPredictor.NearFactor * lower)
+            {
+                NoteDanger();
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// The highest speed in m/s at which two parts can have touched, going by the motion of their craft: their relative speed
+        /// plus how fast their outer ends move because the craft turns. Unity reports impossible speeds for some landing legs
+        /// (200 m/s on a rover that drives at 30), and those must neither trigger nor end up in the report.
+        /// </summary>
+        private static float ContactBound(Part part, Part otherPart)
+        {
+            Vessel own = part.vessel;
+            if (own == null)
+            {
+                return float.MaxValue;
+            }
+            Vector3 relative = KspHelpers.ToV3(own.srf_velocity);
+            float turning = TipSpeed(own);
+            Vessel other = otherPart != null ? otherPart.vessel : null;
+            if (other != null && other != own)
+            {
+                relative -= KspHelpers.ToV3(other.srf_velocity);
+                turning += TipSpeed(other);
+            }
+            return relative.magnitude + turning + BoundMargin;
+        }
+
+        /// <summary>Speed in m/s of the vessel's outer end because of its rotation: turn rate times half its size.</summary>
+        private static float TipSpeed(Vessel vessel)
+        {
+            float halfSize = Mathf.Max(0.5f, 0.5f * vessel.vesselSize.magnitude);
+            return vessel.angularVelocity.magnitude * halfSize;
+        }
+
+        /// <summary>Launch clamps hold a rocket on the pad and touch it all the time.</summary>
+        private static bool IsLaunchClamp(Part part)
+        {
+            return part != null && part.FindModuleImplementing<LaunchClamp>() != null;
+        }
+
+        /// <summary>
+        /// Speed of descent in m/s with which the craft has fallen into the water in this physics step, or 0. KSP judges water in
+        /// its own way, not always through contacts. Has to be called on every physics step, as it compares with the one before.
+        /// </summary>
+        private float SplashSpeed(Vessel vessel)
+        {
+            bool splashedNow = vessel.Splashed && !wasSplashed;
+            float descent = (float)-lastVerticalSpeed; // before the water slowed it down
+            wasSplashed = vessel.Splashed;
+            lastVerticalSpeed = vessel.verticalSpeed;
+            return splashedNow ? Mathf.Max(0f, descent) : 0f;
+        }
+
+        /// <summary>The craft has fallen into the water. Triggers when that was hard enough, and returns true then.</summary>
+        private bool CheckSplash(Vessel vessel, float speed)
+        {
+            if (!Settings.WatchWater)
+            {
+                return false;
+            }
+            WeakPart own = ImpactPredictor.WeakestTowards(vessel, Thresholds.Info(vessel), -KspHelpers.LocalUp(vessel));
+            float threshold = Thresholds.Trigger(own.Tolerance);
+            if (speed < threshold)
+            {
+                if (speed >= ImpactPredictor.NearFactor * threshold)
+                {
+                    NoteDanger();
+                }
+                return false;
+            }
+            ImpactEvent hit = ImpactEvent.None;
+            hit.Hit = true;
+            hit.Source = HitSource.Splash;
+            hit.Category = HitCategory.Water;
+            hit.Speed = speed;
+            hit.NormalSpeed = speed;
+            hit.Threshold = threshold;
+            hit.BreakSpeed = own.Tolerance;
+            hit.OwnPart = own.Name;
+            hit.OwnTitle = own.Title;
+            hit.What = "water";
+            hit.Layer = Layers.Water;
+            Trigger(hit, vessel);
+            return true;
+        }
+
+        /// <summary>KSP event: a part has exploded on the ground or a building.</summary>
+        private void OnCrash(EventReport data)
+        {
+            try
+            {
+                CrashEvent(data, "crash");
+            }
+            catch (Exception e)
+            {
+                Log.Error("SlowMoController.OnCrash", e);
+            }
+        }
+
+        /// <summary>KSP event: a part has exploded against another part (but see <see cref="CategoryOfCrash"/>).</summary>
+        private void OnCollision(EventReport data)
+        {
+            try
+            {
+                CrashEvent(data, "collision");
+            }
+            catch (Exception e)
+            {
+                Log.Error("SlowMoController.OnCollision", e);
+            }
+        }
+
+        /// <summary>
+        /// KSP says that a part has exploded in a crash. This is needed besides the contacts, because KSP's "Collision Enhancer"
+        /// looks for fast hits itself and can destroy a part before Unity notices any contact.
+        /// </summary>
+        /// <param name="data">KSP's event: the part, and a name for what it hit.</param>
+        /// <param name="kind">Which event it was.</param>
+        private void CrashEvent(EventReport data, string kind)
+        {
+            Part part = data != null ? data.origin : null;
+            if (part == null || !Settings.Enabled || sceneEnding || !HighLogic.LoadedSceneIsFlight)
+            {
+                return;
+            }
+            Vessel vessel = watched;
+            // The part has exploded already and may no longer be on the craft.
+            bool ofWatched = vessel != null && (part.vessel == vessel || reports.HasJustDied(part));
+            bool inSession = WarpControl.InSession;
+            bool armed = ofWatched && !inSession && IsArmed(vessel);
+            if (ofWatched || reports.Open != null)
+            {
+                Diag.CrashEvent(kind, part, data.other, ofWatched, armed, inSession);
+            }
+            if (ofWatched && inSession)
+            {
+                NoteSessionDanger(); // the crash goes on
+            }
+            // KSP destroys the part first and says what it hit afterwards: a loss that started a session can be explained now.
+            if (reports.Open != null)
+            {
+                reports.Open.ExplainLoss(part.flightID, data.other, kind == "collision");
+            }
+            if (!armed)
+            {
+                return;
+            }
+            string category = kind == "collision" ? CategoryOfCrash(data.other, vessel) : HitCategory.Ground;
+            if (!HitCategory.IsWatched(category))
+            {
+                return;
+            }
+            // The part did break, so there is no speed to check. The event does not tell the speed either; the craft's own has to
+            // do.
+            float tolerance = Thresholds.PartTolerance(part);
+            ImpactEvent hit = ImpactEvent.None;
+            hit.Hit = true;
+            hit.Source = HitSource.Crash;
+            hit.Category = category;
+            hit.Speed = (float)vessel.srfSpeed;
+            hit.NormalSpeed = hit.Speed;
+            hit.Threshold = Thresholds.Trigger(tolerance);
+            hit.BreakSpeed = tolerance;
+            hit.OwnPart = KspHelpers.PartName(part);
+            hit.OwnTitle = KspHelpers.PartTitle(part);
+            hit.What = string.IsNullOrEmpty(data.other) ? "unknown" : data.other;
+            Trigger(hit, vessel);
+        }
+
+        /// <summary>
+        /// What a part has hit, for KSP's "collision" event. The Collision Enhancer also sends that event for hits on the ground,
+        /// with "the surface" as the other side. So it only counts as another craft when the name is the title of a part of
+        /// another craft nearby.
+        /// </summary>
+        private string CategoryOfCrash(string other, Vessel own)
+        {
+            List<Vessel> loaded = FlightGlobals.VesselsLoaded;
+            for (int i = 0; loaded != null && i < loaded.Count; i++)
+            {
+                Vessel vessel = loaded[i];
+                if (vessel == own || !KspHelpers.IsInPhysics(vessel) || (reports.Open != null && reports.Open.OwnsAny(vessel)))
+                {
+                    continue;
+                }
+                for (int j = 0; j < vessel.parts.Count; j++)
+                {
+                    if (vessel.parts[j] != null && KspHelpers.PartTitle(vessel.parts[j]) == other)
+                    {
+                        return KspHelpers.IsKerbal(vessel.parts[j]) ? HitCategory.Kerbals : HitCategory.Craft;
+                    }
+                }
+            }
+            return HitCategory.Ground;
+        }
+
+        // ----- Lost parts -----
+
+        /// <summary>KSP event: a part is about to explode from heat.</summary>
+        private void OnOverheat(EventReport data)
+        {
+            NoteReason(data, "overheating");
+        }
+
+        /// <summary>KSP event: a part is about to break from air or water pressure.</summary>
+        private void OnOverPressure(EventReport data)
+        {
+            NoteReason(data, "pressure");
+        }
+
+        /// <summary>KSP event: a part is about to break from G-force.</summary>
+        private void OnOverG(EventReport data)
+        {
+            NoteReason(data, "G-force");
+        }
+
+        /// <summary>
+        /// KSP event: a part is being destroyed by a hit on the water. KSP judges that in its buoyancy code, so no crash or
+        /// collision event comes. It starts slow motion while the Water button is on: a hard dive can destroy the whole craft
+        /// in one physics step, and then <see cref="CheckSplash"/> has no craft left to look at. The event may come before or
+        /// after the news of the loss, so the reason is both remembered and added to a loss that is already in the report.
+        /// </summary>
+        private void OnCrashSplashdown(EventReport data)
+        {
+            try
+            {
+                Part part = data != null ? data.origin : null;
+                if (part == null)
+                {
+                    return;
+                }
+                NoteReason(data, ImpactReport.WaterReason);
+                bool ofReport = reports.Open != null && reports.Open.Owns(part.flightID);
+                if (ofReport)
+                {
+                    reports.Open.ExplainByWater(part.flightID);
+                }
+                Vessel vessel = watched;
+                bool ofWatched = vessel != null && part.vessel == vessel;
+                if (!ofReport && !ofWatched)
+                {
+                    return;
+                }
+                bool starts = ofWatched && Settings.Enabled && !sceneEnding && HighLogic.LoadedSceneIsFlight && Settings.WatchWater
+                    && !WarpControl.InSession && IsArmed(vessel);
+                Log.Info("loss: hit the water part=" + KspHelpers.PartName(part) + " source=event armed=" + (starts && !rearming));
+                if (starts)
+                {
+                    TriggerWaterHit(part, vessel);
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Error("SlowMoController.OnCrashSplashdown", e);
+            }
+        }
+
+        /// <summary>
+        /// Starts slow motion for a part of the player's craft that the water is destroying. The part does break, so there is
+        /// no speed to check; the speed shown is the craft's own.
+        /// </summary>
+        /// <param name="part">The part, still on the craft.</param>
+        /// <param name="vessel">The active craft.</param>
+        private void TriggerWaterHit(Part part, Vessel vessel)
+        {
+            float tolerance = Thresholds.PartTolerance(part);
+            ImpactEvent hit = ImpactEvent.None;
+            hit.Hit = true;
+            hit.Source = HitSource.Splash;
+            hit.Category = HitCategory.Water;
+            hit.Speed = (float)vessel.srfSpeed;
+            hit.NormalSpeed = hit.Speed;
+            hit.Threshold = Thresholds.Trigger(tolerance);
+            hit.BreakSpeed = tolerance;
+            hit.OwnPart = KspHelpers.PartName(part);
+            hit.OwnTitle = KspHelpers.PartTitle(part);
+            hit.What = "water";
+            hit.Layer = Layers.Water;
+            Trigger(hit, vessel);
+        }
+
+        /// <summary>Remembers why a part is destroyed; KSP says so around the time it does it.</summary>
+        private void NoteReason(EventReport data, string reason)
+        {
+            if (data != null && data.origin != null)
+            {
+                destroyedBy[data.origin.flightID] = reason;
+            }
+        }
+
+        /// <summary>Why a part was lost, as a player reads it.</summary>
+        private string ReasonOfLoss(Part part, string cause)
+        {
+            if (cause == LossCause.Joint)
+            {
+                return "joint broke";
+            }
+            if (cause == LossCause.Gear)
+            {
+                return "gear broke";
+            }
+            string reason;
+            if (destroyedBy.TryGetValue(part.flightID, out reason))
+            {
+                return reason;
+            }
+            // A second way to the same answer, should the event above not have come: the part is in the water. A crash into
+            // something else is still named, as KSP reports that afterwards (see ImpactReport.ExplainLoss).
+            if (part.WaterContact)
+            {
+                Log.Info("loss: hit the water part=" + KspHelpers.PartName(part) + " source=contact");
+                return ImpactReport.WaterReason;
+            }
+            return "destroyed";
+        }
+
+        /// <summary>KSP event: a part is about to be destroyed. It is still on its craft at this moment.</summary>
         private void OnPartWillDie(Part part)
         {
             try
             {
-                // Remembered for KSP's crash event, which comes after the part has died (spec S2.3d, NEW 0.3.4.1).
                 if (part != null && watched != null && part.vessel == watched)
                 {
-                    if (diedOnWatched.Count > 500)
-                    {
-                        diedOnWatched.Clear();
-                    }
-                    diedOnWatched[part.flightID] = Time.realtimeSinceStartup;
+                    reports.RememberDeadPart(part);
                 }
-                PartLost(part, "die");
+                PartLost(part, LossCause.Die);
             }
             catch (Exception e)
             {
@@ -613,11 +1244,12 @@ namespace SlowMoImpacts
             }
         }
 
+        /// <summary>KSP event: a joint broke under load. Decoupling and staging do not cause it.</summary>
         private void OnJointBreak(EventReport data)
         {
             try
             {
-                PartLost(data != null ? data.origin : null, "joint");
+                PartLost(data != null ? data.origin : null, LossCause.Joint);
             }
             catch (Exception e)
             {
@@ -625,468 +1257,152 @@ namespace SlowMoImpacts
             }
         }
 
+        /// <summary>Looks for landing gear that broke since the last physics step. KSP has no event for that.</summary>
+        private void CheckGear(Vessel vessel)
+        {
+            List<Part> broken = gear.NewlyBroken(vessel);
+            for (int i = 0; i < broken.Count; i++)
+            {
+                PartLost(broken[i], LossCause.Gear);
+            }
+        }
+
+        /// <summary>
+        /// Any craft nearby has lost something: counts it for the report, and triggers when it was the active craft and the
+        /// player has switched "Part loss" on.
+        /// </summary>
+        /// <param name="part">The part concerned.</param>
+        /// <param name="cause">See <see cref="LossCause"/>.</param>
         private void PartLost(Part part, string cause)
         {
             if (part == null || !Settings.Enabled || sceneEnding || !HighLogic.LoadedSceneIsFlight)
             {
                 return;
             }
-            // Diagnostics (spec S11): every lost part while an incident is open, with its height and the contact just before;
-            // CHANGED 0.3.4.1: parts of other craft too (owned=False), 3c2 T7: resting debris exploded during a kerbal's session.
-            if (report != null)
+            if (reports.Open != null)
             {
-                Diag.PartLost(part, cause, report.Owns(part));
-            }
-            // Counted for the open incident's report, during a session and during the re-arm wait (spec S6.5, 0.3.1.1).
-            if (report != null && report.Owns(part))
-            {
-                if (cause == "die")
+                bool ofThisCrash = reports.Owns(part);
+                Diag.PartLost(part, cause, ofThisCrash);
+                if (ofThisCrash)
                 {
-                    report.PartsLost++;
-                }
-                else if (cause == "joint")
-                {
-                    report.JointsBroken++;
-                }
-                else
-                {
-                    report.GearDamaged++;
+                    reports.Open.CountLoss(cause);
                 }
             }
             if (WarpControl.InSession)
             {
-                sessionDangerTime = Time.time; // a part lost during the session: no auto-end yet (spec S4.7)
-                return; // a break-up during a session never starts a second one
+                NoteSessionDanger(); // the crash goes on
+                return;
             }
             Vessel vessel = FlightGlobals.ActiveVessel;
-            // A kerbal who boards a craft makes that craft active before his own part dies, so boarding never counts.
-            if (vessel == null || part.vessel != vessel || !BasicArmed(vessel))
+            if (part.vessel != vessel || !IsArmed(vessel))
             {
                 return;
             }
             if (!Settings.WatchPartLoss)
             {
-                if (rearmPending)
-                {
-                    NoteDanger(); // a lost part restarts the re-arm wait even when part loss does not trigger (spec S5.2)
-                }
+                NoteDanger(); // does not trigger, but the crash is not over
                 return;
             }
             ImpactEvent loss = ImpactEvent.None;
             loss.Hit = true;
-            loss.Predicted = false;
-            loss.Source = "partloss";
+            loss.Source = HitSource.PartLoss;
+            loss.Category = HitCategory.PartLoss;
             loss.Cause = cause;
-            loss.Side = "own";
-            loss.OwnPart = ImpactPredictor.PartName(part);
-            loss.What = ImpactPredictor.PartTitle(part);
-            loss.Category = "partloss";
-            Condition(loss, loss.OwnPart, vessel);
+            loss.Reason = ReasonOfLoss(part, cause);
+            loss.OwnPart = KspHelpers.PartName(part);
+            loss.OwnTitle = KspHelpers.PartTitle(part);
+            loss.OwnId = part.flightID;
+            loss.What = loss.OwnTitle;
+            Trigger(loss, vessel);
         }
 
-        // Landing gear damage (spec S2.8): polled once per physics step on the active craft while the mod is on and either the
-        // part-loss trigger is on or a session runs. A gear that becomes damaged is a lost part (cause gear).
-        private void PollGear(Vessel vessel)
+        /// <summary>KSP event: a part has separated from its parent. Only for the diagnostics.</summary>
+        private void OnPartDeCouple(Part part)
         {
-            if (!(Settings.WatchPartLoss || WarpControl.InSession) || vessel.parts == null)
+            try
             {
-                return;
-            }
-            if (vessel != gearVessel || vessel.parts.Count != gearPartCount)
-            {
-                gearVessel = vessel;
-                gearPartCount = vessel.parts.Count;
-                gearModules.Clear();
-                gearWasDamaged.Clear();
-                for (int i = 0; i < vessel.parts.Count; i++)
+                if (part != null && reports.Open != null)
                 {
-                    Part p = vessel.parts[i];
-                    if (p == null || p.Modules == null)
-                    {
-                        continue;
-                    }
-                    for (int m = 0; m < p.Modules.Count; m++)
-                    {
-                        PartModule module = p.Modules[m];
-                        if (module != null && module.moduleName == "ModuleWheelDamage")
-                        {
-                            gearModules.Add(module);
-                            gearWasDamaged.Add(GearDamaged(module));
-                        }
-                    }
-                }
-                return;
-            }
-            for (int i = 0; i < gearModules.Count; i++)
-            {
-                PartModule module = gearModules[i];
-                if (module == null)
-                {
-                    continue;
-                }
-                bool damaged = GearDamaged(module);
-                if (damaged && !gearWasDamaged[i])
-                {
-                    gearWasDamaged[i] = true;
-                    PartLost(module.part, "gear");
-                }
-                else if (!damaged)
-                {
-                    gearWasDamaged[i] = false;
+                    Diag.Decouple(part, reports.Owns(part));
                 }
             }
+            catch (Exception e)
+            {
+                Log.Error("SlowMoController.OnPartDeCouple", e);
+            }
         }
 
-        private static bool GearDamaged(PartModule module)
-        {
-            Type type = module.GetType();
-            if (type != gearFieldType)
-            {
-                gearFieldType = type;
-                gearField = type.GetField("isDamaged", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if ((gearField == null || gearField.FieldType != typeof(bool)) && !gearFieldMissingLogged)
-                {
-                    gearFieldMissingLogged = true;
-                    Log.Info("gear: field isDamaged not found in " + type.Name);
-                }
-            }
-            if (gearField == null || gearField.FieldType != typeof(bool))
-            {
-                return false;
-            }
-            return (bool)gearField.GetValue(module);
-        }
+        // =====================================================================================================================
+        // Trigger
+        // =====================================================================================================================
 
-        // Spec S5.1: everything except the re-arm wait.
-        private bool BasicArmed(Vessel vessel)
-        {
-            // Kerbals on EVA are watched while the Watch row's Kerbals button is on (spec S2.5, S2.7).
-            if (!HighLogic.LoadedSceneIsFlight || vessel == null || vessel.packed)
-            {
-                return false;
-            }
-            if (vessel.isEVA && !Settings.WatchKerbals)
-            {
-                return false;
-            }
-            if (Time.timeScale <= 0f)
-            {
-                return false; // paused
-            }
-            if (Time.realtimeSinceStartup - offRailsSince < Settings.ArmDelaySeconds)
-            {
-                return false;
-            }
-            if (SettlingFrames(vessel) > 0)
-            {
-                return false;
-            }
-            TimeWarp fetch = TimeWarp.fetch;
-            if (fetch == null || (fetch.Mode == TimeWarp.Modes.HIGH && fetch.current_rate_index > 0))
-            {
-                return false;
-            }
-            if (!armedLogged && !rearmPending)
-            {
-                armedLogged = true;
-                Log.Info("arm: armed vessel=" + vessel.vesselName + " mode=" + Settings.ModeText + " watch=" + Settings.WatchText);
-                Diag.PhysicsSettings(vessel); // diagnostics, once per scene (line L46)
-            }
-            return true;
-        }
-
-        // KSP skips collisions itself while this counter runs (finding: Part.OnCollisionEnter checks it).
-        private static int SettlingFrames(Vessel vessel)
-        {
-            return vessel.IgnoreCollisionsFrames;
-        }
-
-        private static bool IsClamp(Part part)
-        {
-            return part != null && part.FindModulesImplementing<LaunchClamp>().Count > 0;
-        }
-
-        // Danger seen during the re-arm wait: the wait starts again (spec S5.2).
-        private void NoteDanger()
-        {
-            lastConditionTime = Time.realtimeSinceStartup;
-        }
-
-        // A trigger condition was seen (predicted, contact or part loss). During the re-arm wait it restarts the wait, unless it
-        // is clearly a new and harder hit (spec S5.2), which ends the wait at once.
-        private void Condition(ImpactEvent impact, string ownPart, Vessel vessel)
+        /// <summary>
+        /// Every impact found above ends up here. Starts slow motion, unless the mod is still re-arming after the last session
+        /// and this is not clearly a harder hit.
+        /// </summary>
+        /// <param name="impact">The impact.</param>
+        /// <param name="vessel">The active craft.</param>
+        private void Trigger(ImpactEvent impact, Vessel vessel)
         {
             NoteDanger();
-            if (rearmPending)
+            if (rearming)
             {
-                bool harder = !endedByPlayer && impact.Source != "partloss" && impact.Threshold > 0f
-                    && lastTriggerSpeed > 0f && impact.Compared >= BypassLast * lastTriggerSpeed;
-                if (!harder)
+                bool harder = impact.Source != HitSource.PartLoss && lastTriggerSpeed > 0f && impact.Compared >= HarderHit * lastTriggerSpeed;
+                if (endedByPlayer || !harder)
                 {
                     return;
                 }
-                rearmPending = false;
-                Log.Info("arm: rearm bypass speed=" + F1(impact.Compared) + " threshold=" + F1(impact.Threshold) + " last=" + F1(lastTriggerSpeed));
+                rearming = false;
+                Log.Info("arm: rearm bypass speed=" + Fmt.F1(impact.Compared) + " threshold=" + Fmt.F1(impact.Threshold)
+                    + " last=" + Fmt.F1(lastTriggerSpeed));
             }
+            LogTrigger(impact, vessel);
 
-            string landed = (vessel != null && (vessel.Landed || vessel.Splashed)) ? "True" : "False";
-            string eva = (vessel != null && vessel.isEVA) ? "True" : "False";
-            if (impact.Source == "partloss")
+            string reason = WarpControl.TryStart();
+            if (reason.Length > 0)
             {
-                // alt= NEW 0.3.2.1 (line L26): the craft's height above the ground or sea when the part was lost, so a break-up in
-                // the air can be told from one at a touch (3a2 T5.2).
-                float alt = vessel != null ? (float)vessel.radarAltitude : -1f;
-                Log.Info("trigger: partloss cause=" + impact.Cause + " part=" + ownPart + " threshold=none landed=" + landed + " eva=" + eva
-                    + " title=" + impact.What + " alt=" + F1(alt));
-            }
-            else if (impact.Predicted)
-            {
-                Log.Info("trigger: predict source=" + impact.Source + " tti=" + F2(impact.Tti) + " normalSpeed=" + F1(impact.NormalSpeed)
-                    + " speed=" + F1(impact.Speed) + " threshold=" + F1(impact.Threshold) + " side=" + impact.Side + " landed=" + landed + " eva=" + eva
-                    + " slope=" + F0(impact.Slope) + " normal=" + impact.NormalKind + " hit=" + impact.What + " layer=" + impact.Layer
-                    + " ownPart=" + impact.OwnPart + " radius=" + F1(impact.Radius) + " watch=" + impact.Category);
-            }
-            else
-            {
-                Log.Info("trigger: contact source=" + impact.Source + " speed=" + F1(impact.Speed) + " normalSpeed=" + F1(impact.NormalSpeed)
-                    + " threshold=" + F1(impact.Threshold) + " side=" + impact.Side + " landed=" + landed + " eva=" + eva
-                    + " part=" + ownPart + " other=" + impact.What + " layer=" + impact.Layer + " watch=" + impact.Category
-                    + " raw=" + F1(impact.RawSpeed >= 0f ? impact.RawSpeed : impact.Speed));
-            }
-
-            float rate;
-            int index;
-            string notStarted = WarpControl.TryStart(out rate, out index);
-            if (notStarted.Length > 0)
-            {
-                Log.Info("session: skipped reason=" + notStarted);
+                Log.Info("session: skipped reason=" + reason);
                 endedByPlayer = false;
-                BeginRearm();
+                StartRearming();
                 return;
             }
             lastTriggerSpeed = impact.Compared;
-            sessionDangerTime = Time.time;
-            // Report merge (spec S6.5, NEW 0.3.3.1): while the report is pending after the re-arm, a session of the same craft or
-            // of a remnant of it joins the open report; any other craft closes it and starts its own.
-            if (report != null && reportPendingSince > 0f && !report.OwnsAny(vessel))
-            {
-                CloseReport("rearm");
-            }
-            if (report == null)
-            {
-                report = new ImpactReport();
-                report.Begin(vessel, impact);
-            }
-            else
-            {
-                if (reportPendingSince > 0f)
-                {
-                    Log.Info("report: merged sessions=" + (report.Sessions + 1));
-                }
-                report.Add(impact, vessel);
-            }
-            reportPendingSince = -1f;
+            sessionClock = 0f;
+            nextRestLook = 0f;
+            NoteSessionDanger();
+            reports.SessionStarted(vessel, impact);
             Diag.SessionStart();
-            RampGuard.Begin(impact, report);
+            RampGuard.Begin(impact, reports.Open);
             PushLimit.Begin();
             JointScale.Begin();
             Diag.Spin(vessel, "start");
             Diag.Sensors();
+            ShowMessage(StartMessage(impact));
+        }
 
-            string text;
-            if (impact.Source == "partloss")
+        /// <summary>The message on the screen when slow motion starts.</summary>
+        private static string StartMessage(ImpactEvent impact)
+        {
+            if (impact.Source == HitSource.PartLoss)
             {
-                text = "Slow-motion: part lost (" + impact.What + ")";
+                return "Slow-motion: part lost (" + impact.What + ")";
             }
-            else if (impact.Predicted)
-            {
-                text = "Slow-motion: impact predicted in " + F1(impact.Tti) + " s";
-            }
-            else
-            {
-                text = "Slow-motion: impact at " + F0(impact.Speed) + " m/s";
-            }
+            return impact.Predicted
+                ? "Slow-motion: impact predicted in " + Fmt.F1(impact.Tti) + " s"
+                : "Slow-motion: impact at " + Fmt.F0(impact.Speed) + " m/s";
+        }
+
+        /// <summary>A short message in the upper middle of the screen.</summary>
+        private static void ShowMessage(string text)
+        {
             ScreenMessages.PostScreenMessage(text, 3f, ScreenMessageStyle.UPPER_CENTER);
         }
 
-        // Auto-end (spec S4.7, NEW 0.3.1.1): during our session the prediction keeps running (both trigger modes, gates at half,
-        // as in the re-arm wait); a watched hit ahead at half its threshold or more, a contact at half the floor or more and a lost
-        // part are danger. After Settings.AutoEndSeconds GAME seconds without danger, once the ramp is done, the ease to 1x starts.
-        private void WatchSession(Vessel vessel)
-        {
-            if (vessel.packed || WarpControl.Easing)
-            {
-                return;
-            }
-            ImpactPredictor.Shape.Step(vessel);
-            long t0 = Stopwatch.GetTimestamp();
-            ImpactEvent ahead = ImpactPredictor.Predict(vessel, Settings.LookAheadSeconds, true);
-            long dt = Stopwatch.GetTimestamp() - t0;
-            predictTicks += dt;
-            predictCalls++;
-            if (dt > predictMaxTicks)
-            {
-                predictMaxTicks = dt;
-            }
-            if (ahead.Hit || ImpactPredictor.NearRatio >= ImpactPredictor.NearFactor)
-            {
-                sessionDangerTime = Time.time;
-            }
-            if (!WarpControl.Ramping && Time.time - sessionDangerTime >= Settings.AutoEndSeconds)
-            {
-                WarpControl.StartEase();
-            }
-        }
+        // =====================================================================================================================
+        // Button, window and messages
+        // =====================================================================================================================
 
-        // Spec S9 lines "threshold:" (when it changes) and "eva:" (once per kerbal on EVA).
-        private void LogThreshold(Vessel vessel, CraftInfo own)
-        {
-            if (own.PartCount <= 0)
-            {
-                return; // a craft that is gone (2e2: "parts=0" lines); nothing to report
-            }
-            float threshold = Thresholds.OwnOnly(own);
-            string text = "threshold: vessel=" + vessel.vesselName + " threshold=" + F1(threshold) + " weakest=" + own.Weakest
-                + " tolerance=" + F1(own.MinTolerance) + " heaviestPart=" + F3(own.HeaviestBody) + " mass=" + F3(own.Mass)
-                + " parts=" + own.PartCount;
-            string key = vessel.vesselName + "|" + F1(threshold) + "|" + own.Weakest + "|" + own.PartCount;
-            if (key != thresholdLogged)
-            {
-                thresholdLogged = key;
-                Log.Info(text);
-            }
-            if (own.IsEva && evaLogged != vessel)
-            {
-                evaLogged = vessel;
-                Log.Info("eva: kerbal=" + vessel.vesselName + " crashTolerance=" + F1(own.EvaCrashTolerance)
-                    + " splatSpeed=" + F1(own.EvaSplatSpeed) + (own.EvaSplatEnabled ? "" : " (splat off)")
-                    + " mass=" + F3(own.Mass) + " threshold=" + F1(threshold));
-            }
-        }
-
-        private void BeginRearm()
-        {
-            rearmPending = true;
-            sessionEndTime = Time.realtimeSinceStartup;
-            Log.Info("arm: rearm wait " + F1(RearmSeconds()) + " s");
-        }
-
-        private void UpdateRearm()
-        {
-            if (!rearmPending)
-            {
-                return;
-            }
-            float now = Time.realtimeSinceStartup;
-            float wait = RearmSeconds();
-            if (now - sessionEndTime >= wait && now - lastConditionTime >= wait)
-            {
-                rearmPending = false;
-                Log.Info("arm: re-armed");
-                // CHANGED 0.3.3.1 and 0.3.4.1 (spec S6.5): the report stays open until the pieces rest; Update closes it.
-                if (report != null)
-                {
-                    reportPendingSince = now;
-                    nextRestCheck = now + ReportMergeSeconds;
-                    Log.Info("report: pending until rest, at most " + F1(ReportMaxPendingSeconds) + " s");
-                }
-            }
-        }
-
-        private static float RearmSeconds()
-        {
-            return Settings.TriggerBeforeImpact ? Settings.RearmPredictSeconds : Settings.RearmContactSeconds;
-        }
-
-        // Adds a ContactSensor to every part of the vessel that has none, at most twice a second (spec S2.3).
-        // Parts that leave the vessel keep their sensor; OnContact ignores parts of other vessels.
-        private void SyncSensors(Vessel vessel)
-        {
-            float now = Time.realtimeSinceStartup;
-            if (now < nextSensorSync)
-            {
-                return;
-            }
-            nextSensorSync = now + 0.5f;
-            List<Part> parts = vessel.parts;
-            if (parts == null)
-            {
-                return;
-            }
-            int added = 0;
-            for (int i = 0; i < parts.Count; i++)
-            {
-                Part p = parts[i];
-                if (p == null || p.gameObject == null)
-                {
-                    continue;
-                }
-                if (p.gameObject.GetComponent<ContactSensor>() == null)
-                {
-                    p.gameObject.AddComponent<ContactSensor>();
-                    added++;
-                }
-            }
-            if (added > 0)
-            {
-                Log.Info("sensors: vessel=" + vessel.vesselName + " added=" + added + " total=" + parts.Count);
-            }
-        }
-
-        // Spec S6.7 (NEW 0.3.2.1, owner 14 Dec 2026): once per install, a message in the first flight that says whether the mod
-        // is on and where its button is, so a player with many toolbar buttons knows what to look for. Saved as welcomeShown.
-        private void ShowWelcome()
-        {
-            Settings.WelcomeShown = true;
-            string text;
-            if (Settings.Enabled)
-            {
-                text = "Slow-motion Impacts is ON (" + (Settings.TriggerBeforeImpact ? "before impact" : "at impact")
-                    + "). Its snail button in the toolbar: left click turns it off, right click opens the settings.";
-            }
-            else
-            {
-                text = "Slow-motion Impacts is OFF. Its snail button in the toolbar: left click turns it on, right click opens the settings.";
-            }
-            ScreenMessages.PostScreenMessage(text, 12f, ScreenMessageStyle.UPPER_CENTER);
-            Log.Info("welcome: shown enabled=" + Settings.Enabled + " mode=" + Settings.ModeText);
-            Settings.Save("welcome");
-        }
-
-        // Spec S4.8 (NEW 0.3.2.1, line L32): every warp change while the mod is on and no session of its own runs, so a case like
-        // 3a2 T7.1 (the game was at 1x when Better Time Warp's 0.5x was expected) can be read from the log. The mod's own ramp
-        // and ease (one change per step or frame) are not logged.
-        private void OnWarpChanged()
-        {
-            try
-            {
-                if (!Settings.Enabled || WarpControl.InSession)
-                {
-                    return;
-                }
-                TimeWarp fetch = TimeWarp.fetch;
-                if (fetch == null)
-                {
-                    return;
-                }
-                int index = fetch.current_rate_index;
-                float[] rates = fetch.Mode == TimeWarp.Modes.LOW ? fetch.physicsWarpRates : fetch.warpRates;
-                float rate = (rates != null && index >= 0 && index < rates.Length) ? rates[index] : -1f;
-                string text = "warp: index=" + index + " rate=" + Settings.FormatRate(rate) + " target=" + Settings.FormatRate(fetch.tgt_rate)
-                    + " mode=" + fetch.Mode + " rates=" + WarpControl.RatesText(rates);
-                if (text == warpLogged)
-                {
-                    return;
-                }
-                warpLogged = text;
-                Log.Info(text);
-            }
-            catch (Exception e)
-            {
-                Log.Error("SlowMoController.OnWarpChanged", e);
-            }
-        }
-
+        /// <summary>Left click on the toolbar button: the mod on or off.</summary>
         private void OnButtonLeftClick()
         {
             try
@@ -1101,6 +1417,7 @@ namespace SlowMoImpacts
             }
         }
 
+        /// <summary>Right click on the toolbar button: the settings window open or closed.</summary>
         private void OnButtonRightClick()
         {
             try
@@ -1116,60 +1433,75 @@ namespace SlowMoImpacts
             }
         }
 
-        // what: "enabled" or "mode" (toggle line and message), "watch" or "report" (log line only, no message), "autoend" and
-        // "push" (no message).
-        private void OnWindowSwitch(string what)
+        /// <summary>The player has changed something in the window. It is saved already.</summary>
+        private void OnSettingChanged(SettingChange change)
         {
-            if (what == "autoend")
+            switch (change)
             {
-                Log.Info("autoend: " + Settings.TimingText); // log line only (spec L30)
-                return;
+                case SettingChange.OnOrMode:
+                    SwitchChanged("window");
+                    break;
+                case SettingChange.WatchOrReport:
+                    armedLogged = false;
+                    Log.Info("watch: " + Settings.WatchText + " report=" + Settings.ReportMessages);
+                    break;
+                case SettingChange.AutoEnd:
+                    Log.Info("autoend: " + Settings.TimingText);
+                    break;
+                case SettingChange.Diagnostics:
+                    if (Settings.DiagnosticsOn)
+                    {
+                        Diag.TurnedOn(FlightGlobals.ActiveVessel);
+                    }
+                    break;
+                case SettingChange.PushLimit:
+                    break; // used from the next session on
             }
-            if (what == "push")
-            {
-                return; // NEW 0.3.5.1: the "settings: saved (push from window)" line says it all (spec S4.10)
-            }
-            if (what == "diagnostics")
-            {
-                if (Settings.DiagnosticsOn)
-                {
-                    Diag.TurnedOn(FlightGlobals.ActiveVessel); // header lines for a log switched on in flight (spec S11)
-                }
-                return;
-            }
-            if (what == "watch" || what == "report")
-            {
-                armedLogged = false;
-                Log.Info("watch: " + Settings.WatchText + " report=" + Settings.ReportMessages);
-                return;
-            }
-            SwitchChanged("window");
         }
 
+        /// <summary>The mod was switched on or off, or the trigger mode was changed.</summary>
         private void SwitchChanged(string source)
         {
-            if (!Settings.Enabled)
+            if (!WarpControl.InSession)
             {
-                EndSession("disabled");
+                // A crash that is going on ends here for the report, as the wait to re-arm ends below.
+                reports.Close(Settings.Enabled ? ReportTracker.CrashOver : EndReason.Disabled);
             }
-            else if (!WarpControl.InSession)
+            else if (!Settings.Enabled && !KspHelpers.IsPaused)
             {
-                CloseReport("rearm"); // a mode change ends the re-arm wait below, and with it the incident
+                EndEverything(EndReason.Disabled);
             }
-            rearmPending = false;
+            // Otherwise slow motion goes on. If the mod was switched off during a pause, CheckSession ends it after the pause.
+
+            rearming = false;
             armedLogged = false;
             Log.Info("toggle: enabled=" + Settings.Enabled + " mode=" + Settings.ModeText + " source=" + source);
-            string text = !Settings.Enabled
-                ? "Slow-motion Impacts: OFF"
-                : (Settings.TriggerBeforeImpact ? "Slow-motion Impacts: ON (before impact)" : "Slow-motion Impacts: ON (at impact)");
-            ScreenMessages.PostScreenMessage(text, 3f, ScreenMessageStyle.UPPER_CENTER);
-            WarpControl.UpdateWarningPopup(Settings.Enabled);
+            ShowMessage("Slow-motion Impacts: " + (Settings.Enabled ? "ON (" + ModeForPlayers + ")" : "OFF"));
         }
 
-        // Status line of the window (spec S6.3a; CHANGED 0.3.4.1, owner 18 Dec 2026, after 3c2 T2: "Not watching (Kerbals off)"
-        // read as if nothing were watched; the owner chose "On" or "Paused" in the line and dimmed Watch buttons for what cannot
-        // trigger now, see WatchApplies). The mode is shown by the mode buttons.
-        private string DescribeStatus()
+        /// <summary>The trigger mode as a player reads it in a message.</summary>
+        private static string ModeForPlayers
+        {
+            get { return Settings.TriggerBeforeImpact ? "before impact" : "at impact"; }
+        }
+
+        /// <summary>
+        /// Once per install, in the first flight: says whether the mod is on and where its button is. With many mods the toolbar
+        /// is crowded.
+        /// </summary>
+        private void ShowWelcome()
+        {
+            Settings.WelcomeShown = true;
+            string text = Settings.Enabled
+                ? "Slow-motion Impacts is ON (" + ModeForPlayers + "). Its snail button in the toolbar: left click turns it off, right click opens the settings."
+                : "Slow-motion Impacts is OFF. Its snail button in the toolbar: left click turns it on, right click opens the settings.";
+            ScreenMessages.PostScreenMessage(text, 12f, ScreenMessageStyle.UPPER_CENTER);
+            Log.Info("welcome: shown enabled=" + Settings.Enabled + " mode=" + Settings.ModeText);
+            Settings.Save("welcome");
+        }
+
+        /// <summary>The first line of the settings window.</summary>
+        private string StatusText()
         {
             if (!Settings.Enabled)
             {
@@ -1179,288 +1511,29 @@ namespace SlowMoImpacts
             {
                 return "In slow motion";
             }
-            if (rearmPending)
+            if (rearming)
             {
                 return "Re-arming";
             }
-            return Paused() ? "Paused" : "On";
+            return IsIdle() ? "Paused" : "On";
         }
 
-        // Nothing can trigger now: no active craft, a packed one, on-rails time warp, or a kerbal on EVA while Kerbals is off.
-        private static bool Paused()
+        /// <summary>
+        /// Whether a Watch button can have an effect for the craft the player flies now; the window dims the others. While the
+        /// mod is idle that is none of them, except Kerbals for a kerbal on EVA: switching it on is what makes the mod watch the
+        /// kerbal.
+        /// </summary>
+        internal bool WatchApplies(WatchButton which)
         {
-            Vessel vessel = FlightGlobals.ActiveVessel;
-            TimeWarp fetch = TimeWarp.fetch;
-            if (vessel == null || vessel.packed || (fetch != null && fetch.Mode == TimeWarp.Modes.HIGH && fetch.current_rate_index > 0))
-            {
-                return true;
-            }
-            return vessel.isEVA && !Settings.WatchKerbals;
-        }
-
-        // Spec S6.3d (NEW 0.3.4.1): false when Watch button `which` (0 Ground, 1 Water, 2 Craft, 3 Kerbals, 4 Part loss) cannot
-        // start slow motion for the craft you fly now; the window draws it dimmed. While paused every button is dimmed, except
-        // Kerbals for a kerbal on EVA (turning it on is what watches him).
-        internal bool WatchApplies(int which)
-        {
-            if (!Settings.Enabled || !Paused())
+            if (!Settings.Enabled || !IsIdle())
             {
                 return true;
             }
             Vessel vessel = FlightGlobals.ActiveVessel;
-            return which == 3 && vessel != null && !vessel.packed && vessel.isEVA;
+            return which == WatchButton.Kerbals && vessel != null && !vessel.packed && vessel.isEVA;
         }
 
-        // Spec S6.5 (CHANGED 0.3.4.1): the pending report closes once every loaded piece of the incident moves slower than
-        // RestSpeed (checked from ReportMergeSeconds after the re-arm, every RestCheckEvery real seconds), or after
-        // ReportMaxPendingSeconds. Line L43.
-        private void CheckReportRest()
-        {
-            float now = Time.realtimeSinceStartup;
-            float waited = now - reportPendingSince;
-            if (waited >= ReportMaxPendingSeconds)
-            {
-                int stillMoving = MovingPieces();
-                Log.Info("report: rest cap reached moving=" + stillMoving + " after=" + F1(waited) + " s pieces=" + MovingNames());
-                CloseReport("rearm");
-                return;
-            }
-            if (now < nextRestCheck)
-            {
-                return;
-            }
-            nextRestCheck = now + RestCheckEvery;
-            int moving = MovingPieces();
-            if (moving == 0)
-            {
-                Log.Info("report: rest after=" + F1(waited) + " s");
-                CloseReport("rearm");
-            }
-        }
-
-        // Loaded, unpacked vessels that hold a part of the incident and move at RestSpeed or more.
-        private int MovingPieces()
-        {
-            List<Vessel> loaded = FlightGlobals.VesselsLoaded;
-            if (report == null || loaded == null)
-            {
-                return 0;
-            }
-            int moving = 0;
-            for (int i = 0; i < loaded.Count; i++)
-            {
-                Vessel v = loaded[i];
-                if (v == null || !v.loaded || v.packed || v.srfSpeed < RestSpeed)
-                {
-                    continue;
-                }
-                if (report.OwnsAny(v))
-                {
-                    moving++;
-                }
-            }
-            return moving;
-        }
-
-        // NEW 0.3.7.1 (line L43): up to MaxMovingNames pieces of the incident that still move, as "<craft>@<m/s>", separated by ";".
-        private string MovingNames()
-        {
-            List<Vessel> loaded = FlightGlobals.VesselsLoaded;
-            if (report == null || loaded == null)
-            {
-                return "none";
-            }
-            string text = "";
-            int named = 0;
-            int more = 0;
-            for (int i = 0; i < loaded.Count; i++)
-            {
-                Vessel v = loaded[i];
-                if (v == null || !v.loaded || v.packed || v.srfSpeed < RestSpeed || !report.OwnsAny(v))
-                {
-                    continue;
-                }
-                if (named < MaxMovingNames)
-                {
-                    text += (named > 0 ? ";" : "") + v.vesselName + "@" + F1((float)v.srfSpeed);
-                    named++;
-                }
-                else
-                {
-                    more++;
-                }
-            }
-            if (named == 0)
-            {
-                return "none";
-            }
-            return more > 0 ? text + ";+" + more : text;
-        }
-
-        // Spec S2.3e (NEW 0.3.7.1): the highest contact speed the two craft's motion allows. The relative surface speed of the two
-        // craft (the other craft's only when the other collider is a part of another craft) plus, for each craft, its turn rate times
-        // half its size (Vessel.vesselSize, the full size, I 75), times BoundFactor, plus BoundMargin. K from 3f2: rover contacts of
-        // 61.5 m/s at 8.4 m/s and 1.97 rad/s, 210.3 m/s at 30.1 m/s and 8.21 rad/s.
-        internal static float ContactBound(Part part, Part otherPart)
-        {
-            Vessel own = part != null ? part.vessel : null;
-            if (own == null)
-            {
-                return float.MaxValue;
-            }
-            Vector3 rel = ImpactPredictor.ToV3(own.srf_velocity);
-            float turn = own.angularVelocity.magnitude * HalfSize(own);
-            Vessel other = otherPart != null ? otherPart.vessel : null;
-            if (other != null && other != own)
-            {
-                rel -= ImpactPredictor.ToV3(other.srf_velocity);
-                turn += other.angularVelocity.magnitude * HalfSize(other);
-            }
-            return BoundFactor * (rel.magnitude + turn) + BoundMargin;
-        }
-
-        private static float HalfSize(Vessel vessel)
-        {
-            return Mathf.Max(0.5f, 0.5f * vessel.vesselSize.magnitude);
-        }
-
-        // KSP's crash and collision events (spec S2.3d, NEW 0.3.4.1; K from 3c2 T8: KSP's Collision Enhancer exploded a falling
-        // rocket's probe core at 94 m/s before Unity reported any collision, so the contact sensors saw nothing; K from the Part.cs
-        // decompile: Part.HandleCollision fires GameEvents.onCrash (ground, buildings) or onCollision (another part) after it
-        // explodes a part; I 75 the Collision Enhancer fires them too). A part of the watched craft counts as a contact.
-        private void OnCrashEvent(EventReport data)
-        {
-            try
-            {
-                CrashEvent(data, "crash");
-            }
-            catch (Exception e)
-            {
-                Log.Error("SlowMoController.OnCrashEvent", e);
-            }
-        }
-
-        private void OnCollisionEvent(EventReport data)
-        {
-            try
-            {
-                CrashEvent(data, "collision");
-            }
-            catch (Exception e)
-            {
-                Log.Error("SlowMoController.OnCollisionEvent", e);
-            }
-        }
-
-        private void CrashEvent(EventReport data, string kind)
-        {
-            if (data == null || !Settings.Enabled || sceneEnding || !HighLogic.LoadedSceneIsFlight)
-            {
-                return;
-            }
-            Part part = data.origin;
-            if (part == null)
-            {
-                return;
-            }
-            Vessel vessel = watched;
-            float died;
-            bool ofWatched = vessel != null && (part.vessel == vessel
-                || (diedOnWatched.TryGetValue(part.flightID, out died) && Time.realtimeSinceStartup - died <= DiedWindow));
-            bool inSession = WarpControl.InSession;
-            bool armed = ofWatched && !inSession && BasicArmed(vessel);
-            if (ofWatched || report != null)
-            {
-                Diag.CrashEvent(kind, part, data.other, ofWatched, armed, inSession);
-            }
-            if (!ofWatched)
-            {
-                return;
-            }
-            if (inSession)
-            {
-                sessionDangerTime = Time.time; // the crash goes on: no auto-end yet (spec S4.7)
-                return;
-            }
-            if (!armed)
-            {
-                return;
-            }
-            // CHANGED 0.3.5.1 (K from 3d2 T10, 11:20:33): KSP's Collision Enhancer fires onCollision, not onCrash, when it explodes a
-            // part on the ground, with "the surface" as the other side; 0.3.4.1 read every onCollision as a hit on another craft, and
-            // with Craft off the first rocket drop got no slow motion. Now an event counts as a craft or kerbal hit only when its
-            // other text is the title of a part of another loaded craft (not the watched one, not a piece of the open incident);
-            // everything else is ground.
-            string category = kind == "collision" ? OtherCraftCategory(data.other, vessel) : "ground";
-            if (!ImpactPredictor.Watched(category))
-            {
-                return;
-            }
-            // The part has exploded: it was above its tolerance, so no speed check. KSP's event carries no usable speed here, so the
-            // craft's surface speed is logged and used for the message and the report.
-            float tolerance = Thresholds.PartTolerance(part);
-            float speed = (float)vessel.srfSpeed;
-            ImpactEvent crash = ImpactEvent.None;
-            crash.Hit = true;
-            crash.Predicted = false;
-            crash.Source = "crash";
-            crash.Speed = speed;
-            crash.NormalSpeed = speed;
-            crash.Threshold = Thresholds.Trigger(tolerance);
-            crash.BreakSpeed = tolerance;
-            crash.Side = "own";
-            crash.OwnPart = ImpactPredictor.PartName(part);
-            crash.What = string.IsNullOrEmpty(data.other) ? "unknown" : data.other;
-            crash.Layer = -1;
-            crash.Category = category;
-            Condition(crash, crash.OwnPart, vessel);
-        }
-
-        // Spec S2.3d (NEW 0.3.5.1): "craft" or "kerbals" when `other` is the title of a part of another loaded, unpacked craft that is
-        // not the watched one and holds no part of the open incident; else "ground" (the surface, terrain, a building, or a piece of
-        // the watched craft itself).
-        private string OtherCraftCategory(string other, Vessel own)
-        {
-            List<Vessel> loaded = FlightGlobals.VesselsLoaded;
-            if (string.IsNullOrEmpty(other) || loaded == null)
-            {
-                return "ground";
-            }
-            for (int i = 0; i < loaded.Count; i++)
-            {
-                Vessel v = loaded[i];
-                if (v == null || v == own || !v.loaded || v.packed || v.parts == null || (report != null && report.OwnsAny(v)))
-                {
-                    continue;
-                }
-                for (int j = 0; j < v.parts.Count; j++)
-                {
-                    Part p = v.parts[j];
-                    if (p != null && ImpactPredictor.PartTitle(p) == other)
-                    {
-                        return Thresholds.IsKerbal(p) ? "kerbals" : "craft";
-                    }
-                }
-            }
-            return "ground";
-        }
-
-        // Diagnostics (spec S11, line L47): a part decoupled while an incident is open.
-        private void OnPartDeCouple(Part part)
-        {
-            try
-            {
-                if (report != null && part != null)
-                {
-                    Diag.Decouple(part, report.Owns(part));
-                }
-            }
-            catch (Exception e)
-            {
-                Log.Error("SlowMoController.OnPartDeCouple", e);
-            }
-        }
-
+        /// <summary>Called by Unity several times per frame to draw the user interface.</summary>
         private void OnGUI()
         {
             try
@@ -1480,53 +1553,114 @@ namespace SlowMoImpacts
             }
         }
 
-        private void LogPerf()
+        // =====================================================================================================================
+        // Log lines
+        // =====================================================================================================================
+
+        /// <summary>Written once for each craft, and again after a change of the settings.</summary>
+        private void LogArmed(Vessel vessel)
         {
-            double tickMs = 1000.0 / Stopwatch.Frequency;
-            if (predictCalls <= 0)
+            if (armedLogged || rearming)
             {
-                Log.Info("perf: predict calls=0");
+                return;
+            }
+            armedLogged = true;
+            Log.Info("arm: armed vessel=" + vessel.vesselName + " mode=" + Settings.ModeText + " watch=" + Settings.WatchText);
+            Diag.PhysicsSettings(vessel);
+        }
+
+        /// <summary>
+        /// The craft's threshold, whenever something about it changes, and once per kerbal on EVA the kerbal's values. The
+        /// comparison is made without building the text, since this runs on every physics step.
+        /// </summary>
+        private void LogThreshold(Vessel vessel, CraftInfo own)
+        {
+            float threshold = Thresholds.Trigger(own.Weakest.Tolerance);
+            if (vessel != loggedCraft || own.PartCount != loggedParts || own.Weakest.Tolerance != loggedWeakest.Tolerance
+                || own.Weakest.Name != loggedWeakest.Name || vessel.vesselName != loggedName)
+            {
+                loggedCraft = vessel;
+                loggedName = vessel.vesselName;
+                loggedWeakest = own.Weakest;
+                loggedParts = own.PartCount;
+                Log.Info("threshold: vessel=" + vessel.vesselName + " threshold=" + Fmt.F1(threshold) + " weakest=" + own.Weakest.Name
+                    + " tolerance=" + Fmt.F1(own.Weakest.Tolerance) + " heaviestPart=" + Fmt.F3(own.HeaviestBody) + " mass=" + Fmt.F3(own.Mass)
+                    + " parts=" + own.PartCount);
+            }
+            if (own.IsEva && loggedKerbal != vessel)
+            {
+                loggedKerbal = vessel;
+                Log.Info("eva: kerbal=" + vessel.vesselName + " crashTolerance=" + Fmt.F1(own.EvaCrashTolerance) + " splatSpeed=" + Fmt.F1(own.EvaSplatSpeed)
+                    + (own.EvaSplatEnabled ? "" : " (splat off)") + " mass=" + Fmt.F3(own.Mass) + " threshold=" + Fmt.F1(threshold));
+            }
+        }
+
+        /// <summary>What has triggered, with all its numbers.</summary>
+        private static void LogTrigger(ImpactEvent impact, Vessel vessel)
+        {
+            string state = " landed=" + (vessel.Landed || vessel.Splashed) + " eva=" + vessel.isEVA;
+            if (impact.Source == HitSource.PartLoss)
+            {
+                Log.Info("trigger: partloss cause=" + impact.Cause + " part=" + impact.OwnPart + " threshold=none" + state + " title=" + impact.What
+                    + " alt=" + Fmt.F1((float)vessel.radarAltitude));
+            }
+            else if (impact.Predicted)
+            {
+                Log.Info("trigger: predict source=" + impact.Source + " tti=" + Fmt.F2(impact.Tti) + " normalSpeed=" + Fmt.F1(impact.NormalSpeed)
+                    + " speed=" + Fmt.F1(impact.Speed) + " threshold=" + Fmt.F1(impact.Threshold) + " side=" + impact.Side + state
+                    + " slope=" + Fmt.F0(impact.Slope) + " normal=" + impact.NormalKind + " hit=" + impact.What + " layer=" + impact.Layer
+                    + " ownPart=" + impact.OwnPart + " radius=" + Fmt.F1(impact.Radius) + " watch=" + impact.Category);
             }
             else
             {
-                double avg = predictTicks * tickMs / predictCalls;
-                double max = predictMaxTicks * tickMs;
-                Log.Info("perf: predict calls=" + predictCalls + " avgMs=" + Ms(avg) + " maxMs=" + Ms(max));
+                Log.Info("trigger: contact source=" + impact.Source + " speed=" + Fmt.F1(impact.Speed) + " normalSpeed=" + Fmt.F1(impact.NormalSpeed)
+                    + " threshold=" + Fmt.F1(impact.Threshold) + " side=" + impact.Side + state + " part=" + impact.OwnPart + " other=" + impact.What
+                    + " layer=" + impact.Layer + " watch=" + impact.Category + " raw=" + Fmt.F1(impact.RawSpeed >= 0f ? impact.RawSpeed : impact.Speed));
             }
+        }
+
+        /// <summary>
+        /// KSP event: the warp rate has changed. Logged outside sessions, so the log shows which speed the player or another mod
+        /// had set.
+        /// </summary>
+        private void OnWarpChanged()
+        {
+            try
+            {
+                TimeWarp warp = TimeWarp.fetch;
+                if (!Settings.Enabled || WarpControl.InSession || warp == null)
+                {
+                    return;
+                }
+                float[] rates = warp.Mode == TimeWarp.Modes.LOW ? warp.physicsWarpRates : warp.warpRates;
+                int index = warp.current_rate_index;
+                float rate = rates != null && index >= 0 && index < rates.Length ? rates[index] : -1f;
+                string text = "warp: index=" + index + " rate=" + Fmt.Short(rate) + " target=" + Fmt.Short(warp.tgt_rate) + " mode=" + warp.Mode
+                    + " rates=" + WarpControl.RatesText(rates);
+                if (text != loggedWarp)
+                {
+                    loggedWarp = text;
+                    Log.Info(text);
+                }
+            }
+            catch (Exception e)
+            {
+                Log.Error("SlowMoController.OnWarpChanged", e);
+            }
+        }
+
+        /// <summary>At the end of the scene: how much time the prediction and the shape have taken.</summary>
+        private void LogPerformance()
+        {
+            double tickMs = 1000.0 / Stopwatch.Frequency;
+            Log.Info("perf: predict calls=" + predictCalls + (predictCalls > 0
+                ? " avgMs=" + Fmt.F3(predictTicks * tickMs / predictCalls) + " maxMs=" + Fmt.F3(predictMaxTicks * tickMs) : ""));
             CraftShape shape = ImpactPredictor.Shape;
             if (shape.BuildSteps > 0)
             {
-                Log.Info("perf: shape steps=" + shape.BuildSteps + " avgMs=" + Ms(shape.BuildTicks * tickMs / shape.BuildSteps)
-                    + " maxMs=" + Ms(shape.BuildMaxTicks * tickMs) + " parts=" + shape.Count);
-                shape.BuildSteps = 0;
-                shape.BuildTicks = 0;
-                shape.BuildMaxTicks = 0;
+                Log.Info("perf: shape steps=" + shape.BuildSteps + " avgMs=" + Fmt.F3(shape.BuildTicks * tickMs / shape.BuildSteps)
+                    + " maxMs=" + Fmt.F3(shape.BuildMaxTicks * tickMs) + " parts=" + shape.Count);
             }
-        }
-
-        private static string Ms(double v)
-        {
-            return v.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
-        }
-
-        private static string F0(float v)
-        {
-            return v.ToString("0", System.Globalization.CultureInfo.InvariantCulture);
-        }
-
-        private static string F1(float v)
-        {
-            return v.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
-        }
-
-        private static string F3(float v)
-        {
-            return v.ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
-        }
-
-        private static string F2(float v)
-        {
-            return v.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
         }
     }
 }

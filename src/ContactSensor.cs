@@ -3,13 +3,28 @@ using UnityEngine;
 
 namespace SlowMoImpacts
 {
-    // Added to the GameObject of every part of the active vessel (spec S2.3). Part's own GameObject carries the
-    // Rigidbody and Part itself receives OnCollisionEnter there (interop finding Q3), so this component gets the
-    // same Unity message. It only forwards the contact; every rule is in SlowMoController.OnContact.
+    /// <summary>
+    /// Tells the controller when a part hits something. Unity sends OnCollisionEnter to every component on the GameObject that
+    /// has the Rigidbody, so a component added next to KSP's own Part component receives the same messages as the part itself.
+    /// This class only passes the contact on; the rules are in <see cref="SlowMoController.OnContact"/>.
+    /// </summary>
     internal sealed class ContactSensor : MonoBehaviour
     {
+        /// <summary>The part this sensor sits on; looked up at the first contact.</summary>
         private Part part;
 
+        /// <summary>Puts a sensor on the part when it has none yet. Returns true when one was added.</summary>
+        internal static bool AddTo(Part part)
+        {
+            if (part == null || part.gameObject == null || part.gameObject.GetComponent<ContactSensor>() != null)
+            {
+                return false;
+            }
+            part.gameObject.AddComponent<ContactSensor>();
+            return true;
+        }
+
+        /// <summary>Called by Unity when one of the part's colliders starts to touch another collider.</summary>
         private void OnCollisionEnter(Collision collision)
         {
             try
@@ -17,13 +32,9 @@ namespace SlowMoImpacts
                 if (part == null)
                 {
                     part = GetComponent<Part>();
-                    if (part == null)
-                    {
-                        return;
-                    }
                 }
                 SlowMoController controller = SlowMoController.Instance;
-                if (controller != null)
+                if (part != null && controller != null)
                 {
                     controller.OnContact(part, collision);
                 }

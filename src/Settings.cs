@@ -1,207 +1,263 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 
 namespace SlowMoImpacts
 {
-    // Settings file (spec S8): GameData/SlowMoImpacts/PluginData/settings.cfg. KSP's GameDatabase and
-    // ModuleManager do not read PluginData folders. Created on the first save; a release zip never contains it.
+    /// <summary>
+    /// The player's settings, and the file they are kept in: GameData/SlowMoImpacts/PluginData/settings.cfg. They apply to every
+    /// save game. KSP does not load PluginData folders as game data, so changing the file does not disturb KSP's or
+    /// ModuleManager's caches. The file is created at the first change. A setting without a control in the settings window has a
+    /// comment line above it in the file (see <see cref="FileNotes"/>).
+    ///
+    /// The value each field is given here is its default, for a new install and for a key that is missing or bad. To add a
+    /// setting: add a field, a line in Read and a line in Save,
+    /// and a line in FileNotes when the window has no control for it.
+    /// </summary>
     internal static class Settings
     {
-        internal const string NodeName = "SLOWMO_IMPACTS";
+        /// <summary>Name of the node in the file that holds the keys.</summary>
+        private const string NodeName = "SLOWMO_IMPACTS";
 
-        // Slow-motion steps (spec S3): defaults as Better Time Warp's own Slow-Mo set; each step above
-        // MinRate and below 1, each slower than the one before. Step 3 is the rate used at an impact.
+        /// <summary>
+        /// The keys that the settings window has no control for, each with the comment written above it in the file.
+        /// </summary>
+        private static readonly string[,] FileNotes =
+        {
+            { "welcomeShown", "True: the message of the first flight has been shown. False shows it once more." },
+            { "minNormalSpeed", "Lowest speed (m/s, 0.5 to 100) at which a normal part can start slow motion." },
+            { "minDeployableSpeed", "The same for solar panels, radiators and antennas (m/s, 0.2 to 100)." },
+            { "armDelaySeconds", "Real seconds without slow motion after loading or switching craft (0 to 30)." },
+            { "rearmContactSeconds", "At impact: real seconds after a slow motion before the next one (0 to 30)." },
+            { "rearmPredictSeconds", "Before impact: the same (0 to 30)." },
+            { "contactBand", "Before impact: parts this close (m, 0 to 20) to the craft's front count as hitting first." },
+            { "rampGuard", "True: no break-ups from KSP's collision damage while slow motion starts before a predicted hit." },
+            { "jointScale", "True: joints are strengthened while the physics steps are shorter." },
+            { "hullDamage", "True: full damage in slow motion for parts with more than one collider, such as engines." },
+            { "windowX", "Position of the settings window in pixels; -1 in both centres it." },
+            { "windowY", "See windowX." }
+        };
+
+        // ----- Main switches -----
+
+        /// <summary>The mod is on. On by default, so a player who never finds the toolbar button still sees it work.</summary>
+        internal static bool Enabled = true;
+
+        /// <summary>
+        /// The trigger mode. True: "Before impact", slow motion starts when a hit is predicted. False: "At impact", it starts
+        /// when something is hit. (The log and some names call the second one "contact".)
+        /// </summary>
+        internal static bool TriggerBeforeImpact = false;
+
+        /// <summary>The one-time message of the first flight has been shown.</summary>
+        internal static bool WelcomeShown = false;
+
+        // ----- What may start slow motion (the "Watch" buttons). The window makes sure at least one stays on. -----
+
+        /// <summary>Terrain, runway and buildings.</summary>
+        internal static bool WatchGround = true;
+
+        /// <summary>The sea.</summary>
+        internal static bool WatchWater = true;
+
+        /// <summary>Other craft.</summary>
+        internal static bool WatchCraft = false;
+
+        /// <summary>Kerbals on EVA; also decides whether anything is watched while the player flies one.</summary>
+        internal static bool WatchKerbals = false;
+
+        /// <summary>Losing a part of your own craft.</summary>
+        internal static bool WatchPartLoss = false;
+
+        // ----- Game speeds during slow motion, as shares of normal speed. Each is slower than the one before. -----
+
+        /// <summary>Default of step 1.</summary>
         internal const float DefaultRate1 = 0.5f;
+
+        /// <summary>Default of step 2.</summary>
         internal const float DefaultRate2 = 0.25f;
+
+        /// <summary>Default of step 3.</summary>
         internal const float DefaultRate3 = 0.1f;
-        // Lowest allowed step (spec S3.2, owner 12 Dec 2026): 0.05. At 0.01 a craft broke up at the start of slow motion even
-        // with the ramp (2e2 T5) and controls had no visible effect; if 0.05 shows the same, the next step is 0.1.
+
+        /// <summary>
+        /// The lowest speed a step may have. At 0.01x craft broke up at the start and controls had no visible effect.
+        /// </summary>
         internal const float MinRate = 0.05f;
 
-        // CHANGED 0.3.2.1 (owner, 14 Dec 2026): ON on a new install, in the "At contact" mode, so a player who never finds the
-        // toolbar button still sees the mod work; a one-time message in the first flight names the button (spec S6.7).
-        // The player picks "Before impact" in the window.
-        internal static bool Enabled = true;
-        internal static bool TriggerBeforeImpact = false;
-        // NEW 0.3.2.1: the one-time first-flight message (spec S6.7) was shown. Key welcomeShown.
-        internal static bool WelcomeShown = false;
-        // Floor of every impact threshold in m/s (spec S2.2, 9 Dec 2026): the threshold itself is 80 percent of the lower
-        // break speed of the parts involved (Thresholds.cs), never below this value. Settings key minNormalSpeed.
-        internal static float MinNormalSpeed = 5f;
-        // Floor for fragile deployable parts (spec S2.6, 11 Dec 2026): solar panels, radiators and antennas break at
-        // their impactResistance (stock 2 m/s), far below the floor above. Settings key minDeployableSpeed, file only.
-        internal static float MinDeployableSpeed = 1f;
-        // Look-ahead of the prediction in game seconds (spec S2.4; NEW 0.3.1.1: also in the window). Key lookAheadSeconds.
-        internal const float DefaultLookAhead = 2f;
-        internal const float MinLookAhead = 0.2f;
-        internal const float MaxLookAhead = 10f;
-        internal static float LookAheadSeconds = DefaultLookAhead;
-        // Auto-end (spec S4.7, NEW 0.3.1.1, owner 12 Dec 2026): the mod ends its own slow motion after this many GAME seconds
-        // without danger, easing back to 1x. Keys autoEnd and autoEndSeconds; on by default.
-        internal const float DefaultAutoEndSeconds = 1f;
-        internal const float MinAutoEndSeconds = 0.2f;
-        internal const float MaxAutoEndSeconds = 30f;
-        internal static bool AutoEnd = true;
-        internal static float AutoEndSeconds = DefaultAutoEndSeconds;
-        internal static float ArmDelaySeconds = 3f;
-        internal static float RearmContactSeconds = 3f;
-        internal static float RearmPredictSeconds = 1f;
+        /// <summary>Step 1, reached with the warp keys.</summary>
         internal static float Rate1 = DefaultRate1;
-        internal static float Rate2 = DefaultRate2;
-        internal static float Rate3 = DefaultRate3;
-        internal static float WindowX = -1f;
-        internal static float WindowY = -1f;
 
-        // "Watch:" row of the window (spec S2.7, decided 11 Dec 2026): what may start slow motion. Buildings and the runway
-        // count as ground. At least one stays on. Part loss is off on a new install (owner, 11 Dec 2026). CHANGED 0.3.2.1
-        // (owner, 14 Dec 2026, provisional): Craft and Kerbals (which also covers a kerbal on EVA you fly) are off on a new
-        // install until they have been tested in game.
-        internal static bool WatchGround = true;
-        internal static bool WatchWater = true;
-        internal static bool WatchCraft = false;
-        internal static bool WatchKerbals = false;
-        internal static bool WatchPartLoss = false;
-        // Impact report in KSP's message list at the end of every session (spec S6.5); window checkbox and key reportMessage.
-        internal static bool ReportMessages = true;
-        // Parts within this many metres of the craft's furthest point towards a surface set the own break speed
-        // (spec S2.2f, 11 Dec 2026). Settings-file key contactBand only.
+        /// <summary>Step 2, reached with the warp keys.</summary>
+        internal static float Rate2 = DefaultRate2;
+
+        /// <summary>Step 3: the speed an impact goes to.</summary>
+        internal static float Rate3 = DefaultRate3;
+
+        // ----- Times. "Game seconds" pass slower in slow motion; "real seconds" are those on your clock. -----
+
+        /// <summary>Default of <see cref="LookAheadSeconds"/>.</summary>
+        internal const float DefaultLookAhead = 2f;
+
+        /// <summary>Lowest allowed <see cref="LookAheadSeconds"/>.</summary>
+        internal const float MinLookAhead = 0.2f;
+
+        /// <summary>Highest allowed <see cref="LookAheadSeconds"/>.</summary>
+        internal const float MaxLookAhead = 10f;
+
+        /// <summary>How far ahead the prediction looks, in game seconds.</summary>
+        internal static float LookAheadSeconds = DefaultLookAhead;
+
+        /// <summary>Default of <see cref="AutoEndSeconds"/>.</summary>
+        internal const float DefaultAutoEndSeconds = 1f;
+
+        /// <summary>Lowest allowed <see cref="AutoEndSeconds"/>.</summary>
+        internal const float MinAutoEndSeconds = 0.2f;
+
+        /// <summary>Highest allowed <see cref="AutoEndSeconds"/>.</summary>
+        internal const float MaxAutoEndSeconds = 30f;
+
+        /// <summary>The mod ends its slow motion itself when the danger is over.</summary>
+        internal static bool AutoEnd = true;
+
+        /// <summary>For how many game seconds there must have been no danger before that.</summary>
+        internal static float AutoEndSeconds = DefaultAutoEndSeconds;
+
+        /// <summary>
+        /// Real seconds without triggers after a scene start or a switch to another craft, while the craft settles.
+        /// </summary>
+        internal static float ArmDelaySeconds = 3f;
+
+        /// <summary>Real seconds without danger before a new crash can trigger, in the mode "At impact".</summary>
+        internal static float RearmContactSeconds = 3f;
+
+        /// <summary>The same in the mode "Before impact".</summary>
+        internal static float RearmPredictSeconds = 1f;
+
+        // ----- Speeds and distances -----
+
+        /// <summary>
+        /// The lowest speed in m/s at which a normal part can trigger, however fragile it is. The threshold itself is worked out
+        /// per part (see <see cref="Thresholds"/>).
+        /// </summary>
+        internal static float MinNormalSpeed = 5f;
+
+        /// <summary>The same for solar panels, radiators and antennas, which snap off at 2 m/s in stock KSP.</summary>
+        internal static float MinDeployableSpeed = 1f;
+
+        /// <summary>
+        /// Parts within this many metres of the craft's furthest point count as "can touch first" (see
+        /// <see cref="CraftShape"/>).
+        /// </summary>
         internal static float ContactBand = 1f;
-        // Ramp guard (spec S4.9, CHANGED 0.3.5.1, owner 19 Dec 2026): part of the mod, always on; the settings-file key rampGuard (RampGuardOn) is
-        // the escape hatch if it ever clashes with another mod. File only, no window control.
+
+        // ----- Extras -----
+
+        /// <summary>Post an impact report to KSP's message list after each crash.</summary>
+        internal static bool ReportMessages = true;
+
+        /// <summary>See <see cref="RampGuard"/>. Settings file only.</summary>
         internal static bool RampGuardOn = true;
-        // Push limit (spec S4.10, CHANGED 0.3.5.1, owner 19 Dec 2026): a player setting, window checkbox " Limit overlap push",
-        // key pushLimit (PushLimitOn), on by default.
+
+        /// <summary>See <see cref="PushLimit"/>.</summary>
         internal static bool PushLimitOn = true;
-        // Joint scale (spec S4.12, NEW 0.3.7.1, owner 19 Dec 2026): part of the mod, always on; the settings-file key jointScale
-        // (JointScaleOn) is the escape hatch should it ever clash with another mod (for example one that sets joint strengths
-        // every physics step). File only, no window control.
+
+        /// <summary>See <see cref="JointScale"/>. Settings file only.</summary>
         internal static bool JointScaleOn = true;
-        // NEW 0.3.8.1 (owner, 23 Dec 2026): detailed "diag:" lines in KSP.log (spec S11). Window checkbox " Diagnostics in log",
-        // key diagnostics, off by default.
+
+        /// <summary>See <see cref="SecondaryHit"/>. Settings file only.</summary>
+        internal static bool HullDamageOn = true;
+
+        /// <summary>See <see cref="Diag"/>.</summary>
         internal static bool DiagnosticsOn = false;
 
-        private static bool loaded;
+        /// <summary>Position of the settings window in pixels; -1 in both means "not moved yet, centre it".</summary>
+        internal static float WindowX = -1f;
 
-        internal static string FilePath
+        /// <summary>See <see cref="WindowX"/>.</summary>
+        internal static float WindowY = -1f;
+
+        /// <summary>The mod's folder in GameData.</summary>
+        internal static string ModFolder
         {
-            get
-            {
-                return Path.Combine(Path.Combine(Path.Combine(KSPUtil.ApplicationRootPath, "GameData"), "SlowMoImpacts"),
-                    Path.Combine("PluginData", "settings.cfg"));
-            }
+            get { return Path.Combine(KSPUtil.ApplicationRootPath, "GameData", "SlowMoImpacts"); }
         }
 
-        internal static string ModeText
+        /// <summary>The settings file.</summary>
+        private static string FilePath
         {
-            get { return TriggerBeforeImpact ? "predict" : "contact"; }
+            get { return Path.Combine(ModFolder, "PluginData", "settings.cfg"); }
         }
 
-        // Short text of the Watch row for the log, for example "ground,water,craft,kerbals".
-        internal static string WatchText
-        {
-            get
-            {
-                string t = "";
-                if (WatchGround) { t += ",ground"; }
-                if (WatchWater) { t += ",water"; }
-                if (WatchCraft) { t += ",craft"; }
-                if (WatchKerbals) { t += ",kerbals"; }
-                if (WatchPartLoss) { t += ",partloss"; }
-                return t.Length > 0 ? t.Substring(1) : "none";
-            }
-        }
-
+        /// <summary>At least one Watch button is on.</summary>
         internal static bool AnyWatch
         {
             get { return WatchGround || WatchWater || WatchCraft || WatchKerbals || WatchPartLoss; }
         }
 
+        // ----- Texts for the log -----
+
+        /// <summary>The trigger mode: "predict" or "contact".</summary>
+        internal static string ModeText
+        {
+            get { return TriggerBeforeImpact ? "predict" : "contact"; }
+        }
+
+        /// <summary>The Watch buttons that are on, for example "ground,water".</summary>
+        internal static string WatchText
+        {
+            get
+            {
+                string text = (WatchGround ? ",ground" : "") + (WatchWater ? ",water" : "") + (WatchCraft ? ",craft" : "")
+                    + (WatchKerbals ? ",kerbals" : "") + (WatchPartLoss ? ",partloss" : "");
+                return text.Length > 0 ? text.Substring(1) : "none";
+            }
+        }
+
+        /// <summary>The three speeds: "0.5;0.25;0.1".</summary>
         internal static string StepsText
         {
-            get { return FormatRate(Rate1) + ";" + FormatRate(Rate2) + ";" + FormatRate(Rate3); }
+            get { return StepsToText(Rate1, Rate2, Rate3); }
         }
 
-        // "lookAhead=2 autoEnd=True after=1" (lines L2 and L3, NEW 0.3.1.1).
+        /// <summary>The times that can be set in the window.</summary>
         internal static string TimingText
         {
-            get { return "lookAhead=" + Num(LookAheadSeconds) + " autoEnd=" + AutoEnd + " after=" + Num(AutoEndSeconds); }
+            get { return "lookAhead=" + Fmt.Short(LookAheadSeconds) + " autoEnd=" + AutoEnd + " after=" + Fmt.Short(AutoEndSeconds); }
         }
 
-        // "rampGuard=True pushLimit=True jointScale=True diagnostics=False" (lines L2 and L3; diagnostics= NEW 0.3.8.1).
-        internal static string GuardText
+        /// <summary>The protections against break-ups, and the diagnostics.</summary>
+        private static string GuardText
         {
-            get { return "rampGuard=" + RampGuardOn + " pushLimit=" + PushLimitOn + " jointScale=" + JointScaleOn + " diagnostics=" + DiagnosticsOn; }
+            get { return "rampGuard=" + RampGuardOn + " pushLimit=" + PushLimitOn + " jointScale=" + JointScaleOn + " diagnostics=" + DiagnosticsOn + " hullDamage=" + HullDamageOn; }
         }
 
-        internal static string FormatRate(float rate)
+        /// <summary>Three speeds as one text, separated by semicolons.</summary>
+        private static string StepsToText(float r1, float r2, float r3)
         {
-            return rate.ToString("0.###", CultureInfo.InvariantCulture);
+            return Fmt.Short(r1) + ";" + Fmt.Short(r2) + ";" + Fmt.Short(r3);
         }
 
+        // ----- File -----
+
+        /// <summary>
+        /// Reads the settings file. Called once, at game start, while every field still holds its default: a missing file, a
+        /// missing key or a bad value therefore leaves the default in place.
+        /// </summary>
         internal static void Load()
         {
-            if (loaded)
-            {
-                return;
-            }
-            loaded = true;
-
             string source = "default";
             try
             {
-                string path = FilePath;
-                if (File.Exists(path))
+                if (File.Exists(FilePath))
                 {
-                    ConfigNode root = ConfigNode.Load(path);
-                    ConfigNode node = root == null ? null : root.GetNode(NodeName);
+                    ConfigNode root = ConfigNode.Load(FilePath);
+                    ConfigNode node = root != null ? root.GetNode(NodeName) : null;
                     if (node != null)
                     {
                         source = "file";
-                        Enabled = ParseBool(node, "enabled", true);
-                        TriggerBeforeImpact = ParseBool(node, "triggerBeforeImpact", false);
-                        WelcomeShown = ParseBool(node, "welcomeShown", false);
-                        MinNormalSpeed = ParseFloat(node, "minNormalSpeed", 5f, 0.5f, 100f);
-                        MinDeployableSpeed = ParseFloat(node, "minDeployableSpeed", 1f, 0.2f, 100f);
-                        LookAheadSeconds = ParseFloat(node, "lookAheadSeconds", DefaultLookAhead, MinLookAhead, MaxLookAhead);
-                        AutoEnd = ParseBool(node, "autoEnd", true);
-                        AutoEndSeconds = ParseFloat(node, "autoEndSeconds", DefaultAutoEndSeconds, MinAutoEndSeconds, MaxAutoEndSeconds);
-                        ArmDelaySeconds = ParseFloat(node, "armDelaySeconds", 3f, 0f, 30f);
-                        RearmContactSeconds = ParseFloat(node, "rearmContactSeconds", 3f, 0f, 30f);
-                        RearmPredictSeconds = ParseFloat(node, "rearmPredictSeconds", 1f, 0f, 30f);
-                        float r1 = ParseFloat(node, "rate1", DefaultRate1, MinRate, 0.999f);
-                        float r2 = ParseFloat(node, "rate2", DefaultRate2, MinRate, 0.999f);
-                        float r3 = ParseFloat(node, "rate3", DefaultRate3, MinRate, 0.999f);
-                        string why;
-                        if (ValidSteps(r1, r2, r3, out why))
-                        {
-                            Rate1 = r1;
-                            Rate2 = r2;
-                            Rate3 = r3;
-                        }
-                        else
-                        {
-                            Log.Warn("settings: bad value '" + FormatRate(r1) + ";" + FormatRate(r2) + ";" + FormatRate(r3)
-                                + "' for rate1;rate2;rate3, using " + FormatRate(DefaultRate1) + ";" + FormatRate(DefaultRate2) + ";" + FormatRate(DefaultRate3));
-                        }
-                        WatchGround = ParseBool(node, "watchGround", true);
-                        WatchWater = ParseBool(node, "watchWater", true);
-                        WatchCraft = ParseBool(node, "watchCraft", false);
-                        WatchKerbals = ParseBool(node, "watchKerbals", false);
-                        WatchPartLoss = ParseBool(node, "watchPartLoss", false);
-                        if (!AnyWatch)
-                        {
-                            Log.Warn("settings: bad value 'none' for watch, using ground");
-                            WatchGround = true;
-                        }
-                        ReportMessages = ParseBool(node, "reportMessage", true);
-                        ContactBand = ParseFloat(node, "contactBand", 1f, 0f, 20f);
-                        RampGuardOn = ParseBool(node, "rampGuard", true);
-                        PushLimitOn = ParseBool(node, "pushLimit", true);
-                        JointScaleOn = ParseBool(node, "jointScale", true);
-                        DiagnosticsOn = ParseBool(node, "diagnostics", false);
-                        WindowX = ParseFloat(node, "windowX", -1f, -100000f, 100000f);
-                        WindowY = ParseFloat(node, "windowY", -1f, -100000f, 100000f);
+                        Read(node);
                     }
                     else
                     {
@@ -214,53 +270,117 @@ namespace SlowMoImpacts
                 Log.Error("Settings.Load", e);
                 source = "default (read error)";
             }
-
             Log.Info("settings: loaded enabled=" + Enabled + " mode=" + ModeText + " steps=" + StepsText + " source=" + source
-                + " watch=" + WatchText + " report=" + ReportMessages + " band=" + Num(ContactBand) + " " + TimingText + " " + GuardText);
+                + " watch=" + WatchText + " report=" + ReportMessages + " band=" + Fmt.Short(ContactBand) + " " + TimingText + " " + GuardText);
+            if (source == "file" && LacksNotes())
+            {
+                Save("comments added"); // a file from an earlier version
+            }
         }
 
+        /// <summary>The settings file has no comment line at all.</summary>
+        private static bool LacksNotes()
+        {
+            try
+            {
+                return !File.ReadAllText(FilePath).Contains("//");
+            }
+            catch (Exception e)
+            {
+                Log.Error("Settings.LacksNotes", e);
+                return false;
+            }
+        }
+
+        /// <summary>Takes the values from the file's node. The numbers after a field are the allowed range.</summary>
+        private static void Read(ConfigNode node)
+        {
+            ReadBool(node, "enabled", ref Enabled);
+            ReadBool(node, "triggerBeforeImpact", ref TriggerBeforeImpact);
+            ReadBool(node, "welcomeShown", ref WelcomeShown);
+            ReadFloat(node, "minNormalSpeed", ref MinNormalSpeed, 0.5f, 100f);
+            ReadFloat(node, "minDeployableSpeed", ref MinDeployableSpeed, 0.2f, 100f);
+            ReadFloat(node, "lookAheadSeconds", ref LookAheadSeconds, MinLookAhead, MaxLookAhead);
+            ReadBool(node, "autoEnd", ref AutoEnd);
+            ReadFloat(node, "autoEndSeconds", ref AutoEndSeconds, MinAutoEndSeconds, MaxAutoEndSeconds);
+            ReadFloat(node, "armDelaySeconds", ref ArmDelaySeconds, 0f, 30f);
+            ReadFloat(node, "rearmContactSeconds", ref RearmContactSeconds, 0f, 30f);
+            ReadFloat(node, "rearmPredictSeconds", ref RearmPredictSeconds, 0f, 30f);
+
+            ReadFloat(node, "rate1", ref Rate1, MinRate, 0.999f);
+            ReadFloat(node, "rate2", ref Rate2, MinRate, 0.999f);
+            ReadFloat(node, "rate3", ref Rate3, MinRate, 0.999f);
+            if (WhyStepsAreBad(Rate1, Rate2, Rate3).Length > 0)
+            {
+                // Each may be fine alone but not together; mixing them with defaults could be just as wrong.
+                Log.Warn("settings: bad value '" + StepsText + "' for rate1;rate2;rate3, using "
+                    + StepsToText(DefaultRate1, DefaultRate2, DefaultRate3));
+                Rate1 = DefaultRate1;
+                Rate2 = DefaultRate2;
+                Rate3 = DefaultRate3;
+            }
+
+            ReadBool(node, "watchGround", ref WatchGround);
+            ReadBool(node, "watchWater", ref WatchWater);
+            ReadBool(node, "watchCraft", ref WatchCraft);
+            ReadBool(node, "watchKerbals", ref WatchKerbals);
+            ReadBool(node, "watchPartLoss", ref WatchPartLoss);
+            if (!AnyWatch)
+            {
+                Log.Warn("settings: bad value 'none' for watch, using ground");
+                WatchGround = true;
+            }
+
+            ReadBool(node, "reportMessage", ref ReportMessages);
+            ReadFloat(node, "contactBand", ref ContactBand, 0f, 20f);
+            ReadBool(node, "rampGuard", ref RampGuardOn);
+            ReadBool(node, "pushLimit", ref PushLimitOn);
+            ReadBool(node, "jointScale", ref JointScaleOn);
+            ReadBool(node, "diagnostics", ref DiagnosticsOn);
+            ReadBool(node, "hullDamage", ref HullDamageOn);
+            ReadFloat(node, "windowX", ref WindowX, -100000f, 100000f);
+            ReadFloat(node, "windowY", ref WindowY, -100000f, 100000f);
+        }
+
+        /// <summary>Writes the settings file.</summary>
+        /// <param name="why">What changed, for the log.</param>
         internal static void Save(string why)
         {
             try
             {
-                string path = FilePath;
-                string dir = Path.GetDirectoryName(path);
-                if (!string.IsNullOrEmpty(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                }
-
+                Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
                 ConfigNode root = new ConfigNode();
                 ConfigNode node = root.AddNode(NodeName);
-                node.AddValue("enabled", Enabled ? "True" : "False");
-                node.AddValue("triggerBeforeImpact", TriggerBeforeImpact ? "True" : "False");
-                node.AddValue("welcomeShown", WelcomeShown ? "True" : "False");
-                node.AddValue("minNormalSpeed", Num(MinNormalSpeed));
-                node.AddValue("minDeployableSpeed", Num(MinDeployableSpeed));
-                node.AddValue("lookAheadSeconds", Num(LookAheadSeconds));
-                node.AddValue("autoEnd", AutoEnd ? "True" : "False");
-                node.AddValue("autoEndSeconds", Num(AutoEndSeconds));
-                node.AddValue("armDelaySeconds", Num(ArmDelaySeconds));
-                node.AddValue("rearmContactSeconds", Num(RearmContactSeconds));
-                node.AddValue("rearmPredictSeconds", Num(RearmPredictSeconds));
-                node.AddValue("rate1", FormatRate(Rate1));
-                node.AddValue("rate2", FormatRate(Rate2));
-                node.AddValue("rate3", FormatRate(Rate3));
-                node.AddValue("watchGround", WatchGround ? "True" : "False");
-                node.AddValue("watchWater", WatchWater ? "True" : "False");
-                node.AddValue("watchCraft", WatchCraft ? "True" : "False");
-                node.AddValue("watchKerbals", WatchKerbals ? "True" : "False");
-                node.AddValue("watchPartLoss", WatchPartLoss ? "True" : "False");
-                node.AddValue("reportMessage", ReportMessages ? "True" : "False");
-                node.AddValue("contactBand", Num(ContactBand));
-                node.AddValue("rampGuard", RampGuardOn ? "True" : "False");
-                node.AddValue("pushLimit", PushLimitOn ? "True" : "False");
-                node.AddValue("jointScale", JointScaleOn ? "True" : "False");
-                node.AddValue("diagnostics", DiagnosticsOn ? "True" : "False");
-                node.AddValue("windowX", WindowX.ToString("0", CultureInfo.InvariantCulture));
-                node.AddValue("windowY", WindowY.ToString("0", CultureInfo.InvariantCulture));
-                root.Save(path);
-
+                node.AddValue("enabled", Enabled.ToString()); // "True" or "False" in every language
+                node.AddValue("triggerBeforeImpact", TriggerBeforeImpact.ToString());
+                node.AddValue("welcomeShown", WelcomeShown.ToString());
+                node.AddValue("minNormalSpeed", Fmt.Short(MinNormalSpeed));
+                node.AddValue("minDeployableSpeed", Fmt.Short(MinDeployableSpeed));
+                node.AddValue("lookAheadSeconds", Fmt.Short(LookAheadSeconds));
+                node.AddValue("autoEnd", AutoEnd.ToString());
+                node.AddValue("autoEndSeconds", Fmt.Short(AutoEndSeconds));
+                node.AddValue("armDelaySeconds", Fmt.Short(ArmDelaySeconds));
+                node.AddValue("rearmContactSeconds", Fmt.Short(RearmContactSeconds));
+                node.AddValue("rearmPredictSeconds", Fmt.Short(RearmPredictSeconds));
+                node.AddValue("rate1", Fmt.Short(Rate1));
+                node.AddValue("rate2", Fmt.Short(Rate2));
+                node.AddValue("rate3", Fmt.Short(Rate3));
+                node.AddValue("watchGround", WatchGround.ToString());
+                node.AddValue("watchWater", WatchWater.ToString());
+                node.AddValue("watchCraft", WatchCraft.ToString());
+                node.AddValue("watchKerbals", WatchKerbals.ToString());
+                node.AddValue("watchPartLoss", WatchPartLoss.ToString());
+                node.AddValue("reportMessage", ReportMessages.ToString());
+                node.AddValue("contactBand", Fmt.Short(ContactBand));
+                node.AddValue("rampGuard", RampGuardOn.ToString());
+                node.AddValue("pushLimit", PushLimitOn.ToString());
+                node.AddValue("jointScale", JointScaleOn.ToString());
+                node.AddValue("diagnostics", DiagnosticsOn.ToString());
+                node.AddValue("hullDamage", HullDamageOn.ToString());
+                node.AddValue("windowX", Fmt.F0(WindowX));
+                node.AddValue("windowY", Fmt.F0(WindowY));
+                root.Save(FilePath);
+                AddNotes();
                 Log.Info("settings: saved (" + why + ") enabled=" + Enabled + " mode=" + ModeText + " steps=" + StepsText
                     + " watch=" + WatchText + " report=" + ReportMessages + " " + TimingText + " " + GuardText);
             }
@@ -270,69 +390,89 @@ namespace SlowMoImpacts
             }
         }
 
-        // Spec S3.2: every step at least MinRate and below 1, each slower than the one before.
-        internal static bool ValidSteps(float r1, float r2, float r3, out string why)
+        /// <summary>
+        /// Puts the comments of <see cref="FileNotes"/> into the file KSP has just written, each on a line of its own above its
+        /// key. KSP skips such lines when it reads the file.
+        /// </summary>
+        private static void AddNotes()
+        {
+            List<string> lines = new List<string>();
+            foreach (string line in File.ReadAllLines(FilePath))
+            {
+                int equals = line.IndexOf('=');
+                string key = equals > 0 ? line.Substring(0, equals).Trim() : "";
+                for (int i = 0; i < FileNotes.GetLength(0); i++)
+                {
+                    if (FileNotes[i, 0] == key)
+                    {
+                        string indent = line.Substring(0, line.Length - line.TrimStart().Length);
+                        lines.Add(indent + "// " + FileNotes[i, 1]);
+                    }
+                }
+                lines.Add(line);
+            }
+            File.WriteAllLines(FilePath, lines.ToArray());
+        }
+
+        /// <summary>
+        /// Why three speeds cannot be used as the slow-motion steps, as a text for the player, or "" when they are fine.
+        /// </summary>
+        internal static string WhyStepsAreBad(float r1, float r2, float r3)
         {
             if (r1 < MinRate || r2 < MinRate || r3 < MinRate)
             {
-                why = "each step must be at least " + FormatRate(MinRate);
-                return false;
+                return "each step must be at least " + Fmt.Short(MinRate);
             }
             if (r1 >= 1f || r2 >= 1f || r3 >= 1f)
             {
-                why = "each step must be below 1";
-                return false;
+                return "each step must be below 1";
             }
-            if (!(r2 < r1))
+            if (r2 >= r1)
             {
-                why = "step 2 must be slower (smaller) than step 1";
-                return false;
+                return "step 2 must be slower (smaller) than step 1";
             }
-            if (!(r3 < r2))
+            if (r3 >= r2)
             {
-                why = "step 3 must be slower (smaller) than step 2";
-                return false;
+                return "step 3 must be slower (smaller) than step 2";
             }
-            why = "";
-            return true;
+            return "";
         }
 
-        private static string Num(float value)
-        {
-            return value.ToString("0.###", CultureInfo.InvariantCulture);
-        }
-
-        private static bool ParseBool(ConfigNode node, string key, bool fallback)
+        /// <summary>Reads True or False. A missing key leaves the field as it is; so does a bad value, with a warning.</summary>
+        private static void ReadBool(ConfigNode node, string key, ref bool field)
         {
             string text = node.GetValue(key);
             if (string.IsNullOrEmpty(text))
             {
-                return fallback;
+                return;
             }
             bool value;
             if (bool.TryParse(text.Trim(), out value))
             {
-                return value;
+                field = value;
+                return;
             }
-            Log.Warn("settings: bad value '" + text + "' for " + key + ", using " + fallback);
-            return fallback;
+            Log.Warn("settings: bad value '" + text + "' for " + key + ", using " + field);
         }
 
-        private static float ParseFloat(ConfigNode node, string key, float fallback, float min, float max)
+        /// <summary>
+        /// Reads a number between min and max. A missing key leaves the field as it is; so does a bad value, with a warning.
+        /// </summary>
+        private static void ReadFloat(ConfigNode node, string key, ref float field, float min, float max)
         {
             string text = node.GetValue(key);
             if (string.IsNullOrEmpty(text))
             {
-                return fallback;
+                return;
             }
             float value;
             if (float.TryParse(text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value)
-                && !float.IsNaN(value) && value >= min && value <= max)
+                && value >= min && value <= max) // both comparisons are false for "not a number"
             {
-                return value;
+                field = value;
+                return;
             }
-            Log.Warn("settings: bad value '" + text + "' for " + key + ", using " + Num(fallback));
-            return fallback;
+            Log.Warn("settings: bad value '" + text + "' for " + key + ", using " + Fmt.Short(field));
         }
     }
 }

@@ -1,73 +1,174 @@
-using System;
 using System.Collections.Generic;
-using System.Reflection;
 using UnityEngine;
 
 namespace SlowMoImpacts
 {
-    // What the mod knows about one craft for the break-speed thresholds (spec S2.2). Refreshed when the part count
-    // changes and at most every RefreshSeconds.
+    /// <summary>The part that breaks first, out of some group of parts.</summary>
+    internal struct WeakPart
+    {
+        /// <summary>
+        /// The impact speed in m/s it survives; <see cref="Thresholds.NoBreak"/> when there is no such part.
+        /// </summary>
+        internal float Tolerance;
+
+        /// <summary>KSP's internal part name, for the log.</summary>
+        internal string Name;
+
+        /// <summary>The part name a player sees, for the report.</summary>
+        internal string Title;
+
+        /// <summary>"No part at all": the starting value of a search for the weakest one.</summary>
+        internal static WeakPart None
+        {
+            get { return new WeakPart { Tolerance = Thresholds.NoBreak, Name = "", Title = "" }; }
+        }
+    }
+
+    /// <summary>
+    /// What the mod knows about one craft as a whole. Made and kept up to date by <see cref="Thresholds.Info"/>.
+    /// </summary>
     internal sealed class CraftInfo
     {
-        internal float MinTolerance;          // lowest break speed (m/s) among the craft's parts (wheel parts count since 0.2.3)
-        internal string Weakest = "";         // the part that has it
-        internal float HeaviestBody;          // largest Rigidbody mass among the craft's parts (tonnes)
-        internal float Mass;                  // whole craft: part mass plus resources (tonnes)
+        /// <summary>The craft's weakest part. Tolerance 0 when the craft has no parts, so the floor decides.</summary>
+        internal WeakPart Weakest = WeakPart.None;
+
+        /// <summary>
+        /// The largest mass of a single part's Rigidbody, in tonnes (see <see cref="Thresholds.BreakSpeed"/>).
+        /// </summary>
+        internal float HeaviestBody;
+
+        /// <summary>Mass of the whole craft with its resources, in tonnes. Only for the log.</summary>
+        internal float Mass;
+
+        /// <summary>Number of parts when this was filled in.</summary>
         internal int PartCount = -1;
+
+        /// <summary>Real time in seconds when this was filled in.</summary>
         internal float Refreshed = -1000f;
-        internal bool IsEva;                  // the craft is a kerbal on EVA
+
+        /// <summary>
+        /// The craft is a kerbal on EVA; the three fields below are only set then. They are only used in the log.
+        /// </summary>
+        internal bool IsEva;
+
+        /// <summary>The kerbal's own crash tolerance in m/s.</summary>
         internal float EvaCrashTolerance;
+
+        /// <summary>KSP's KerbalEVA.splatSpeed in m/s.</summary>
         internal float EvaSplatSpeed;
+
+        /// <summary>KSP's KerbalEVA.splatEnabled.</summary>
         internal bool EvaSplatEnabled;
     }
 
-    // Break-speed thresholds (spec S2.2, decided 9 Dec 2026).
-    // KSP's own rule, read in the decompiled Part.HandleCollision (tier 1a, Part.cs lines 10445 to 10482): a part is
-    // NOT destroyed when the relative speed is at most its crashTolerance; when the other collider has a Rigidbody it is
-    // also not destroyed when relative speed x that Rigidbody's mass (tonnes) is at most crashTolerance; contacts on a
-    // collider tagged Wheel_Piston_Collider are skipped. So a part breaks above max(tolerance, tolerance / other mass).
-    // The mod triggers at Factor (80 percent) of the lower break speed of the two sides, never below
-    // Settings.MinNormalSpeed (the floor, default 5 m/s). Ground, water and buildings have no Rigidbody: own side only.
+    /// <summary>
+    /// Decides which impact speeds matter: the speed at which something breaks, and the speed at which slow motion starts.
+    ///
+    /// KSP's own rule (from Part.HandleCollision): every part has a crashTolerance in m/s. A part survives a hit when the
+    /// relative speed is at most its crashTolerance. When the other object has a Rigidbody, it also survives when the relative
+    /// speed times that body's mass in tonnes is at most its crashTolerance, so light objects do less harm. Contacts on a wheel's
+    /// suspension collider never count.
+    ///
+    /// The mod starts slow motion at 80 percent of the speed that would break something on either side, and never below a floor.
+    /// Ground, water and buildings have no Rigidbody and do not break here, so for them only your own craft's side counts.
+    /// </summary>
     internal static class Thresholds
     {
+        /// <summary>Slow motion starts at this share of the break speed, so near misses and hard bumps are seen too.</summary>
         internal const float Factor = 0.8f;
+
+        /// <summary>Unity tag of a wheel's suspension collider. KSP ignores contacts on it.</summary>
         internal const string WheelTag = "Wheel_Piston_Collider";
-        private const float RefreshSeconds = 2f;
+
+        /// <summary>The break speed of something that cannot break.</summary>
         internal const float NoBreak = float.MaxValue;
 
+        /// <summary>
+        /// A craft's data is refreshed after this many real seconds even when its part count is the same, because fuel use
+        /// changes masses.
+        /// </summary>
+        private const float RefreshSeconds = 2f;
+
+        /// <summary>The cache is emptied beyond this many craft, so destroyed ones do not pile up in it.</summary>
+        private const int MaxCached = 64;
+
+        /// <summary>The data of every craft asked about in this scene.</summary>
         private static readonly Dictionary<Vessel, CraftInfo> cache = new Dictionary<Vessel, CraftInfo>();
 
+        /// <summary>Forgets every craft (at the start and end of a flight scene).</summary>
         internal static void Clear()
         {
             cache.Clear();
         }
 
+        /// <summary>The lowest threshold for normal parts in m/s, from the settings file.</summary>
         internal static float Floor
         {
             get { return Settings.MinNormalSpeed; }
         }
 
-        // Threshold for a break speed (spec S2.2): 80 percent of it, never below the floor.
+        /// <summary>The lowest speed at which any rule can start slow motion. Slower contacts need no further checks.</summary>
+        internal static float LowestFloor
+        {
+            get { return Mathf.Min(Floor, Settings.MinDeployableSpeed); }
+        }
+
+        /// <summary>
+        /// The speed at which slow motion starts, for a normal part that breaks at <paramref name="breakSpeed"/>.
+        /// </summary>
         internal static float Trigger(float breakSpeed)
         {
             return Mathf.Max(Floor, Factor * breakSpeed);
         }
 
-        // Break speed of a part with this tolerance, hit by a body of this Rigidbody mass (tonnes; 0 or less = no Rigidbody).
-        internal static float BreakSpeed(float tolerance, float otherBody)
+        /// <summary>The same for a fragile deployable part, which has a lower floor of its own.</summary>
+        internal static float DeployableTrigger(float breakSpeed)
         {
-            if (otherBody > 0f)
+            return Mathf.Max(Settings.MinDeployableSpeed, Factor * breakSpeed);
+        }
+
+        /// <summary>
+        /// KSP's rule turned into one speed: above it, a part with this tolerance breaks when it meets an object of this mass.
+        /// </summary>
+        /// <param name="tolerance">The part's tolerance in m/s.</param>
+        /// <param name="otherMass">
+        /// Mass of the other object's Rigidbody in tonnes; 0 when it has none (ground, buildings).
+        /// </param>
+        internal static float BreakSpeed(float tolerance, float otherMass)
+        {
+            return otherMass > 0f ? Mathf.Max(tolerance, tolerance / otherMass) : tolerance;
+        }
+
+        /// <summary>The impact speed in m/s one part survives.</summary>
+        internal static float PartTolerance(Part part)
+        {
+            if (part == null)
             {
-                return Mathf.Max(tolerance, tolerance / otherBody);
+                return NoBreak;
+            }
+            float tolerance = part.crashTolerance;
+
+            // A kerbal on EVA has a second limit, the "splat" speed. It is 50 m/s by default, so crashTolerance usually decides.
+            KerbalEVA eva = part.FindModuleImplementing<KerbalEVA>();
+            if (eva != null && eva.splatEnabled && eva.splatSpeed > 0f)
+            {
+                tolerance = Mathf.Min(tolerance, eva.splatSpeed);
+            }
+
+            // Some landing gear is damaged at a lower speed than the one that destroys it, and damaged gear counts as broken.
+            float gear = GearDamage.ImpactVelocity(part);
+            if (gear > 0f)
+            {
+                tolerance = Mathf.Min(tolerance, gear);
             }
             return tolerance;
         }
 
-        // Fragile deployable parts (spec S2.6, read in ModuleDeployablePart, 2c1 decompile): OnCollisionEnter breaks the
-        // panels when collision.relativeVelocity.magnitude > impactResistance, or > impactResistanceRetracted when isTracking
-        // is set and the part is RETRACTED; breakPanels does nothing when the part is packed, already BROKEN, or has
-        // neither a pivot nor a panelBreakTransform. Returns that break speed, or NoBreak when the part cannot break this way.
-        // Compared with the FULL relative speed, as KSP does.
+        /// <summary>
+        /// The speed in m/s at which the part's solar panel, radiator or antenna snaps off, or <see cref="NoBreak"/> when it
+        /// has none that can. These break long before the part itself (stock: 2 m/s). The conditions are those of KSP's
+        /// ModuleDeployablePart, which compares the full relative speed, not only the speed into the surface.
+        /// </summary>
         internal static float DeployableBreak(Part part)
         {
             if (part == null || part.packed)
@@ -81,201 +182,84 @@ namespace SlowMoImpacts
             }
             if (!module.hasPivot && module.panelBreakTransform == null)
             {
-                return NoBreak;
+                return NoBreak; // KSP finds nothing to break off
             }
-            if (module.isTracking && module.deployState == ModuleDeployablePart.DeployState.RETRACTED)
-            {
-                return module.impactResistanceRetracted;
-            }
-            return module.impactResistance;
+            bool foldedAway = module.isTracking && module.deployState == ModuleDeployablePart.DeployState.RETRACTED;
+            return foldedAway ? module.impactResistanceRetracted : module.impactResistance;
         }
 
-        // Threshold for a deployable break speed: 80 percent of it, never below its own floor (Settings.MinDeployableSpeed).
-        internal static float DeployableTrigger(float breakSpeed)
-        {
-            return Mathf.Max(Settings.MinDeployableSpeed, Factor * breakSpeed);
-        }
-
-        // The lowest speed any rule can trigger at: below it the sweep and the contact check do nothing.
-        internal static float LowestFloor
-        {
-            get { return Mathf.Min(Floor, Settings.MinDeployableSpeed); }
-        }
-
-        // Own side only (ground, water, buildings, radar estimate).
-        internal static float OwnOnly(CraftInfo own)
-        {
-            return Trigger(own.MinTolerance);
-        }
-
-        // The tolerance of one part. For a kerbal on EVA the lower of crashTolerance and KerbalEVA.splatSpeed
-        // (spec S2.5; splatSpeed's use was not found in the decompiled KerbalEVA, so this only matters if it is lower).
-        internal static float PartTolerance(Part part)
-        {
-            if (part == null)
-            {
-                return NoBreak;
-            }
-            float tolerance = part.crashTolerance;
-            KerbalEVA eva = part.FindModuleImplementing<KerbalEVA>();
-            if (eva != null && eva.splatEnabled && eva.splatSpeed > 0f && eva.splatSpeed < tolerance)
-            {
-                tolerance = eva.splatSpeed;
-            }
-            // Landing gear (spec S2.2f, NEW 0.3.1.1): ModuleWheelDamage damages the gear when the normal speed on its damage
-            // collider reaches impactDamageVelocity (0 = off, the default; K from the 2e1 decompile, HandleCollisionVelocity).
-            // A damaged gear counts as a broken part (owner, 11 Dec 2026), so the lower value wins. Read by name like isDamaged.
-            float gear = GearImpactVelocity(part);
-            if (gear > 0f && gear < tolerance)
-            {
-                tolerance = gear;
-            }
-            return tolerance;
-        }
-
-        private static Type gearType;
-        private static FieldInfo gearVelocityField;
-
-        // ModuleWheelDamage.impactDamageVelocity of the part, or 0 when it has none or the field is not found.
-        internal static float GearImpactVelocity(Part part)
-        {
-            if (part.Modules == null)
-            {
-                return 0f;
-            }
-            for (int m = 0; m < part.Modules.Count; m++)
-            {
-                PartModule module = part.Modules[m];
-                if (module == null || module.moduleName != "ModuleWheelDamage")
-                {
-                    continue;
-                }
-                Type type = module.GetType();
-                if (type != gearType)
-                {
-                    gearType = type;
-                    gearVelocityField = type.GetField("impactDamageVelocity", BindingFlags.Public | BindingFlags.Instance);
-                    if (gearVelocityField != null && gearVelocityField.FieldType != typeof(float))
-                    {
-                        gearVelocityField = null;
-                    }
-                }
-                if (gearVelocityField == null)
-                {
-                    return 0f;
-                }
-                return (float)gearVelocityField.GetValue(module);
-            }
-            return 0f;
-        }
-
-        // Rigidbody mass of a part in tonnes, or 0 when it has none (physicsless parts use their parent's Rigidbody).
+        /// <summary>
+        /// Mass in tonnes of the part's own Rigidbody, or 0 when it has none (KSP merges small parts into their parent).
+        /// </summary>
         internal static float BodyMass(Part part)
         {
-            if (part == null || part.rb == null)
-            {
-                return 0f;
-            }
-            return part.rb.mass;
+            return part != null && part.rb != null ? part.rb.mass : 0f;
         }
 
-        internal static bool IsWheel(Part part)
-        {
-            return part != null && part.FindModuleImplementing<ModuleWheelBase>() != null;
-        }
-
-        // A kerbal on EVA (for the Watch row: Kerbals, spec S2.7).
-        internal static bool IsKerbal(Part part)
-        {
-            return part != null && part.FindModuleImplementing<KerbalEVA>() != null;
-        }
-
+        /// <summary>The craft's data, taken from the cache unless a part was lost or added or the data is too old.</summary>
         internal static CraftInfo Info(Vessel vessel)
         {
             CraftInfo info;
             if (!cache.TryGetValue(vessel, out info))
             {
-                if (cache.Count > 64)
+                if (cache.Count >= MaxCached)
                 {
                     cache.Clear();
                 }
                 info = new CraftInfo();
                 cache[vessel] = info;
             }
-            List<Part> parts = vessel.parts;
-            int count = parts == null ? 0 : parts.Count;
+            int count = vessel.parts != null ? vessel.parts.Count : 0;
             float now = Time.realtimeSinceStartup;
             if (count != info.PartCount || now - info.Refreshed > RefreshSeconds)
             {
-                Fill(vessel, info, count, now);
+                info.PartCount = count;
+                info.Refreshed = now;
+                Measure(vessel, info);
             }
             return info;
         }
 
-        private static void Fill(Vessel vessel, CraftInfo info, int count, float now)
+        /// <summary>
+        /// Goes through the craft's parts and fills in everything in <paramref name="info"/> that depends on them.
+        /// </summary>
+        private static void Measure(Vessel vessel, CraftInfo info)
         {
-            info.PartCount = count;
-            info.Refreshed = now;
-            float minTolerance = NoBreak;
-            string weakest = "";
-            float minAll = NoBreak;
-            string weakestAll = "";
+            WeakPart weakest = WeakPart.None;
             float heaviest = 0f;
             float mass = 0f;
             bool isEva = false;
-            List<Part> parts = vessel.parts;
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < info.PartCount; i++)
             {
-                Part p = parts[i];
-                if (p == null)
+                Part part = vessel.parts[i];
+                if (part == null)
                 {
                     continue;
                 }
-                mass += p.mass + p.GetResourceMass();
-                float body = BodyMass(p);
-                if (body > heaviest)
+                mass += part.mass + part.GetResourceMass();
+                heaviest = Mathf.Max(heaviest, BodyMass(part));
+                float tolerance = PartTolerance(part);
+                if (tolerance < weakest.Tolerance)
                 {
-                    heaviest = body;
+                    weakest.Tolerance = tolerance;
+                    weakest.Name = KspHelpers.PartName(part);
+                    weakest.Title = KspHelpers.PartTitle(part);
                 }
-                float tolerance = PartTolerance(p);
-                if (tolerance < minAll)
-                {
-                    minAll = tolerance;
-                    weakestAll = ImpactPredictor.PartName(p);
-                }
-                KerbalEVA eva = p.FindModuleImplementing<KerbalEVA>();
+                KerbalEVA eva = part.FindModuleImplementing<KerbalEVA>();
                 if (eva != null)
                 {
                     isEva = true;
-                    info.EvaCrashTolerance = p.crashTolerance;
+                    info.EvaCrashTolerance = part.crashTolerance;
                     info.EvaSplatSpeed = eva.splatSpeed;
                     info.EvaSplatEnabled = eva.splatEnabled;
                 }
-                // Landing gear count since 0.2.3 (owner, 11 Dec 2026): a gear leg can break too. KSP still skips contacts on
-                // the wheel collider itself; the contact rule (SlowMoController.OnContact) keeps that.
-                if (tolerance < minTolerance)
-                {
-                    minTolerance = tolerance;
-                    weakest = ImpactPredictor.PartName(p);
-                }
             }
-            if (minTolerance >= NoBreak)
+            if (weakest.Tolerance >= NoBreak)
             {
-                // A craft made of wheel parts only.
-                minTolerance = minAll;
-                weakest = weakestAll;
+                weakest.Tolerance = 0f; // no parts: let the floor decide
             }
-            if (minTolerance >= NoBreak)
-            {
-                minTolerance = 0f; // no parts: the floor applies
-            }
-            if (heaviest <= 0f)
-            {
-                heaviest = mass;
-            }
-            info.MinTolerance = minTolerance;
             info.Weakest = weakest;
-            info.HeaviestBody = heaviest;
+            info.HeaviestBody = heaviest > 0f ? heaviest : mass;
             info.Mass = mass;
             info.IsEva = isEva;
         }

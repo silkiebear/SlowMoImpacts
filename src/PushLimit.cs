@@ -1,61 +1,62 @@
 using System.Collections.Generic;
-using System.Globalization;
 using UnityEngine;
 
 namespace SlowMoImpacts
 {
-    // Push limit (spec S4.10, NEW 0.3.4.1, a fix candidate under test in tier 3d; a player setting since 0.3.5.1). K from 3c2: pieces of a crash remnant that
-    // overlap each other touched at 40 to 200 m/s at 1 ms steps (0.05x) while the craft moved at 12 to 15 m/s, and then broke up
-    // in the air; resting debris on the launch pad (overlapping by up to 0.35 m) started exploding right after another craft's
-    // slow motion began (17:19:44), although it had been still for 12 s. I 55: Unity resolves an overlap by pushing the two
-    // bodies apart, and the shorter the physics step, the harder that push can be, up to Rigidbody.maxDepenetrationVelocity.
-    // During every session (any start: predicted, contact, part loss) this class lowers that limit to Limit for the Rigidbody
-    // of every part of every loaded, unpacked vessel (bystanders too: physics warp slows them all), adds new bodies each physics
-    // step (a split makes new vessels, not new bodies), and puts every remembered value back when the session ends.
-    // It does not touch KSP's collision damage: a real hit is judged on the speed before the solver, so it still breaks parts.
-    // K from 3d2 (19 Dec 2026): before the change KSP's bodies held 1E+32 (Unity's "no limit"), so the limit does act; with the
-    // ramp guard off, remnants with the push limit lost no part in the air (2 runs) but still split, without it 4 parts. CHANGED
-    // 0.3.5.1 (owner, 19 Dec 2026: "keep it, with its button in settings; I can test over time how it affects other craft"):
-    // a saved window checkbox " Limit overlap push" (Settings.PushLimitOn, key pushLimit, default True) replaces the test switch.
+    /// <summary>
+    /// Keeps overlapping pieces from being thrown apart during slow motion ("Limit overlap push" in the settings window).
+    ///
+    /// The problem: in slow motion each physics step covers much less game time (1 ms at 0.05x instead of 20 ms). When two bodies
+    /// overlap, which is common in wreckage, Unity pushes them apart within a few steps, and the shorter the step, the higher the
+    /// speed that takes. Unity caps that speed per body with Rigidbody.maxDepenetrationVelocity, but KSP leaves the cap at "none"
+    /// (1E+32). In tests, debris resting 170 m away exploded (about 80 parts) when slow motion started for something else; with
+    /// this limit 0 to 20 parts did.
+    ///
+    /// During a session this class lowers the cap on every part of every craft nearby, because slow motion slows them all. The
+    /// old values are put back afterwards. Real hits are not affected: KSP judges those by the speed before Unity separates the
+    /// bodies.
+    /// </summary>
     internal static class PushLimit
     {
-        internal const float Limit = 3f;    // m/s; below the crash tolerance of almost every part (6 and more), so a push apart
-                                            // alone cannot break a part
+        /// <summary>
+        /// The cap in m/s. It is below the crash tolerance of almost every part (6 and more), so the push alone cannot break one.
+        /// </summary>
+        internal const float Limit = 3f;
 
-        private static bool active;
+        /// <summary>The limit is in force.</summary>
+        internal static bool Active { get; private set; }
+
+        /// <summary>Physics steps since it started (for the log).</summary>
         private static int steps;
+
+        /// <summary>The value the bodies had before, "mixed" when they differed (for the log).</summary>
         private static string before = "";
+
+        /// <summary>Every body seen since the start, with its own value.</summary>
         private static readonly Dictionary<Rigidbody, float> saved = new Dictionary<Rigidbody, float>();
 
-        internal static bool Active
-        {
-            get { return active; }
-        }
-
-        // A session started (spec S4.1). Line L44.
+        /// <summary>A slow-motion session has started.</summary>
         internal static void Begin()
         {
-            if (active)
-            {
-                Stop("new session");
-            }
+            Stop("new session");
             if (!Settings.PushLimitOn)
             {
                 Log.Info("push: skipped reason=off");
                 return;
             }
-            active = true;
+            Active = true;
             steps = 0;
             before = "";
-            saved.Clear();
             Apply();
-            Log.Info("push: on limit=" + Num(Limit) + " bodies=" + saved.Count + " before=" + (before.Length > 0 ? before : "none"));
+            Log.Info("push: on limit=" + Fmt.Short(Limit) + " bodies=" + saved.Count + " before=" + (before.Length > 0 ? before : "none"));
         }
 
-        // Every physics step, after the ramp step and the ramp guard.
+        /// <summary>
+        /// Call on every physics step. Includes craft that came into range and ends the limit with the session.
+        /// </summary>
         internal static void Step()
         {
-            if (!active)
+            if (!Active)
             {
                 return;
             }
@@ -68,14 +69,14 @@ namespace SlowMoImpacts
             Apply();
         }
 
-        // Line L45. Puts back every value it changed, for the bodies that still exist.
+        /// <summary>Puts back every value, on the bodies that still exist. Does nothing when the limit is not in force.</summary>
         internal static void Stop(string reason)
         {
-            if (!active)
+            if (!Active)
             {
                 return;
             }
-            active = false;
+            Active = false;
             int restored = 0;
             foreach (KeyValuePair<Rigidbody, float> pair in saved)
             {
@@ -85,48 +86,31 @@ namespace SlowMoImpacts
                     restored++;
                 }
             }
-            int bodies = saved.Count;
+            Log.Info("push: off reason=" + reason + " steps=" + steps + " bodies=" + saved.Count + " restored=" + restored);
             saved.Clear();
-            Log.Info("push: off reason=" + reason + " steps=" + steps + " bodies=" + bodies + " restored=" + restored);
         }
 
+        /// <summary>Limits every body that has not been seen yet.</summary>
         private static void Apply()
         {
             List<Vessel> loaded = FlightGlobals.VesselsLoaded;
-            if (loaded == null)
+            for (int i = 0; loaded != null && i < loaded.Count; i++)
             {
-                return;
-            }
-            for (int i = 0; i < loaded.Count; i++)
-            {
-                Vessel v = loaded[i];
-                if (v == null || !v.loaded || v.packed || v.parts == null)
+                if (!KspHelpers.IsInPhysics(loaded[i]))
                 {
                     continue;
                 }
-                for (int j = 0; j < v.parts.Count; j++)
+                List<Part> parts = loaded[i].parts;
+                for (int j = 0; j < parts.Count; j++)
                 {
-                    Part p = v.parts[j];
-                    if (p == null)
-                    {
-                        continue;
-                    }
-                    Rigidbody body = p.rb;
+                    Rigidbody body = parts[j] != null ? parts[j].rb : null;
                     if (body == null || saved.ContainsKey(body))
                     {
                         continue;
                     }
                     float old = body.maxDepenetrationVelocity;
-                    string text = Num(old);
-                    if (before.Length == 0)
-                    {
-                        before = text;
-                    }
-                    else if (before != "mixed" && before != text)
-                    {
-                        before = "mixed";
-                    }
                     saved[body] = old;
+                    NoteBefore(Fmt.ShortOrExponent(old));
                     if (old > Limit)
                     {
                         body.maxDepenetrationVelocity = Limit;
@@ -135,14 +119,17 @@ namespace SlowMoImpacts
             }
         }
 
-        // 3 -> "3", 10 -> "10", 1E+32 -> "1E+32".
-        internal static string Num(float v)
+        /// <summary>Keeps <see cref="before"/> up to date with one more old value.</summary>
+        private static void NoteBefore(string value)
         {
-            if (v >= 1000000f)
+            if (before.Length == 0)
             {
-                return v.ToString("0.###E+0", CultureInfo.InvariantCulture);
+                before = value;
             }
-            return v.ToString("0.###", CultureInfo.InvariantCulture);
+            else if (before != value)
+            {
+                before = "mixed";
+            }
         }
     }
 }

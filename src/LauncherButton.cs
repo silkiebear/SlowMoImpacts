@@ -5,45 +5,75 @@ using UnityEngine;
 
 namespace SlowMoImpacts
 {
-    // Stock app launcher button (spec S6.1, S6.2). One per flight scene, owned by SlowMoController.
-    // Left click: turn slow-motion on impact on or off. Right click: open or close the settings window.
-    // Icon: off (snail alone), on before impact (warning-triangle badge), on at contact (X badge); spec S6.2.
-    // Tooltip while the mouse is over the button, drawn with IMGUI in KSP's skin; SlowMoController.OnGUI calls DrawTooltip.
-    // Adapted from VolumetricsPerformance 0.3.0 LauncherButton (the owner's own code).
+    /// <summary>
+    /// The mod's button in KSP's own toolbar (the "application launcher"), in flight and in the map view. Left click switches the
+    /// mod on or off, right click opens the settings. The picture shows the state: a snail, with a badge when the mod is on. One
+    /// per flight scene, owned by the controller.
+    /// </summary>
     internal sealed class LauncherButton
     {
-        private const ApplicationLauncher.AppScenes Scenes =
-            ApplicationLauncher.AppScenes.FLIGHT | ApplicationLauncher.AppScenes.MAPVIEW;
+        /// <summary>Where the button shows.</summary>
+        private const ApplicationLauncher.AppScenes Scenes = ApplicationLauncher.AppScenes.FLIGHT | ApplicationLauncher.AppScenes.MAPVIEW;
 
-        // Icon files in GameData/SlowMoImpacts/Icons/, 38 x 38 pixels, PNG with transparency.
-        private static readonly string[] IconNames =
-        {
-            "slowmo-off", "slowmo-on-predict", "slowmo-on-contact"
-        };
-        private static Texture2D[] icons;
+        /// <summary>Place of the picture "off" in <see cref="IconNames"/>.</summary>
+        private const int IconOff = 0;
 
-        // Title line in KSP's yellow tooltip-title colour, then the two usage lines (owner's wording, 8 Dec 2026).
-        private const string TooltipText = "<color=#ffd24a><b>Slow-motion Impacts</b></color>\n"
-            + "Left-click to Toggle\nRight-click for Settings";
-        // The tooltip goes away when the mouse moves this far (pixels) from where the hover started, in case the
-        // launcher misses a hover-out callback (for example when the toolbar slides away).
+        /// <summary>Place of the picture "on, before impact".</summary>
+        private const int IconPredict = 1;
+
+        /// <summary>Place of the picture "on, at impact".</summary>
+        private const int IconContact = 2;
+
+        /// <summary>The picture files in the mod's Icons folder, without ".png". 38 x 38 pixels, with transparency.</summary>
+        private static readonly string[] IconNames = { "slowmo-off", "slowmo-on-predict", "slowmo-on-contact" };
+
+        /// <summary>Size of the pictures in pixels.</summary>
+        private const int IconSize = 38;
+
+        /// <summary>Shown while the mouse is over the button. The first line has the yellow of KSP's tooltip titles.</summary>
+        private const string TooltipText = "<color=#ffd24a><b>Slow-motion Impacts</b></color>\nLeft-click to Toggle\nRight-click for Settings";
+
+        /// <summary>
+        /// The tooltip goes away when the mouse has moved this many pixels, in case KSP forgets to say that it has left the
+        /// button (for example when the toolbar slides away).
+        /// </summary>
         private const float HoverRadius = 60f;
 
+        /// <summary>The loaded pictures. Static, so they are loaded only once per game run.</summary>
+        private static Texture2D[] icons;
+
+        /// <summary>Called on a left click.</summary>
         private readonly Action onLeftClick;
+
+        /// <summary>Called on a right click.</summary>
         private readonly Action onRightClick;
+
+        /// <summary>KSP's button, or null while there is none.</summary>
         private ApplicationLauncherButton button;
+
+        /// <summary>The picture the button shows now; -1 when there is no button.</summary>
         private int shownIcon = -1;
+
+        /// <summary>The mouse is over the button.</summary>
         private bool hovering;
+
+        /// <summary>Where the mouse was when it came over the button.</summary>
         private Vector2 hoverStart;
+
+        /// <summary>The first tooltip of the scene has been logged.</summary>
         private bool tooltipLogged;
+
+        /// <summary>Look of the tooltip; made when it is first drawn.</summary>
         private GUIStyle tooltipStyle;
 
+        /// <summary>Makes the object; the button itself appears with <see cref="Start"/>.</summary>
         internal LauncherButton(Action leftClick, Action rightClick)
         {
             onLeftClick = leftClick;
             onRightClick = rightClick;
         }
 
+        /// <summary>Adds the button, now or as soon as KSP's toolbar is ready.</summary>
         internal void Start()
         {
             GameEvents.onGUIApplicationLauncherReady.Add(OnLauncherReady);
@@ -54,6 +84,7 @@ namespace SlowMoImpacts
             }
         }
 
+        /// <summary>Removes the button at the end of the scene.</summary>
         internal void Destroy()
         {
             GameEvents.onGUIApplicationLauncherReady.Remove(OnLauncherReady);
@@ -61,29 +92,18 @@ namespace SlowMoImpacts
             RemoveButton();
         }
 
-        // Called every frame by the controller; changes the texture only when the state changes.
+        /// <summary>Call every frame: shows the picture for this state. Does nothing when it is shown already.</summary>
         internal void SetState(bool enabled, bool predict)
         {
-            try
+            int icon = !enabled ? IconOff : (predict ? IconPredict : IconContact);
+            if (button != null && icon != shownIcon)
             {
-                if (button == null)
-                {
-                    return;
-                }
-                int index = !enabled ? 0 : (predict ? 1 : 2);
-                if (index == shownIcon)
-                {
-                    return;
-                }
-                button.SetTexture(Icon(index));
-                shownIcon = index;
-            }
-            catch (Exception e)
-            {
-                Log.Error("LauncherButton.SetState", e);
+                button.SetTexture(Icon(icon));
+                shownIcon = icon;
             }
         }
 
+        /// <summary>KSP event: the toolbar is there.</summary>
         private void OnLauncherReady()
         {
             try
@@ -93,14 +113,14 @@ namespace SlowMoImpacts
                     return;
                 }
                 button = ApplicationLauncher.Instance.AddModApplication(
-                    OnTrue, OnFalse, OnHover, OnHoverOut, Nothing, Nothing, Scenes, Icon(0));
+                    OnTrue, DoNothing, OnHover, OnHoverOut, DoNothing, DoNothing, Scenes, Icon(IconOff));
                 if (button == null)
                 {
                     Log.Info("button: not added (launcher returned null)");
                     return;
                 }
                 button.onRightClick = OnRightClick;
-                shownIcon = 0;
+                shownIcon = IconOff;
                 Log.Info("button: added scene=" + HighLogic.LoadedScene);
             }
             catch (Exception e)
@@ -109,18 +129,13 @@ namespace SlowMoImpacts
             }
         }
 
+        /// <summary>KSP event: the toolbar is about to be taken down.</summary>
         private void OnLauncherUnreadifying(GameScenes scene)
         {
-            try
-            {
-                RemoveButton();
-            }
-            catch (Exception e)
-            {
-                Log.Error("LauncherButton.OnLauncherUnreadifying", e);
-            }
+            RemoveButton();
         }
 
+        /// <summary>Takes the button off the toolbar.</summary>
         private void RemoveButton()
         {
             try
@@ -140,8 +155,13 @@ namespace SlowMoImpacts
             hovering = false;
         }
 
-        // The stock button is a two-state toggle. It is set back to "off" at once (without callbacks),
-        // so every left click arrives here as OnTrue and the button never stays highlighted.
+        /// <summary>
+        /// Left click. KSP's button is a switch that stays pressed after a click. It is released here at once (false = without
+        /// calling back), so every click arrives as "switched on".
+        ///
+        /// Do not rename this method. Mods that manage the toolbar (for example Adjustable Mod Panel) recognise a button by the
+        /// name of the DLL plus the name of this method; with another name players would lose their pin and scene settings.
+        /// </summary>
         private void OnTrue()
         {
             try
@@ -150,10 +170,7 @@ namespace SlowMoImpacts
                 {
                     button.SetFalse(false);
                 }
-                if (onLeftClick != null)
-                {
-                    onLeftClick();
-                }
+                onLeftClick();
             }
             catch (Exception e)
             {
@@ -161,18 +178,12 @@ namespace SlowMoImpacts
             }
         }
 
-        private void OnFalse()
-        {
-        }
-
+        /// <summary>Right click.</summary>
         private void OnRightClick()
         {
             try
             {
-                if (onRightClick != null)
-                {
-                    onRightClick();
-                }
+                onRightClick();
             }
             catch (Exception e)
             {
@@ -180,119 +191,105 @@ namespace SlowMoImpacts
             }
         }
 
+        /// <summary>The mouse has come over the button.</summary>
         private void OnHover()
         {
-            try
-            {
-                hovering = true;
-                hoverStart = new Vector2(Input.mousePosition.x, Input.mousePosition.y);
-            }
-            catch (Exception e)
-            {
-                Log.Error("LauncherButton.OnHover", e);
-            }
+            hovering = true;
+            hoverStart = MousePosition();
         }
 
+        /// <summary>The mouse has left the button.</summary>
         private void OnHoverOut()
         {
-            try
-            {
-                hovering = false;
-            }
-            catch (Exception e)
-            {
-                Log.Error("LauncherButton.OnHoverOut", e);
-            }
+            hovering = false;
         }
 
-        // Called from SlowMoController.OnGUI while the settings window is closed.
+        /// <summary>For the callbacks of KSP's button that are not needed.</summary>
+        private static void DoNothing()
+        {
+        }
+
+        /// <summary>Mouse position in pixels, counted from the lower left corner of the screen.</summary>
+        private static Vector2 MousePosition()
+        {
+            return new Vector2(Input.mousePosition.x, Input.mousePosition.y);
+        }
+
+        /// <summary>Draws the tooltip when the mouse is over the button. Must be called from OnGUI.</summary>
         internal void DrawTooltip()
         {
-            try
+            if (!hovering || button == null)
             {
-                if (!hovering || button == null)
-                {
-                    return;
-                }
-                Vector2 now = new Vector2(Input.mousePosition.x, Input.mousePosition.y);
-                if ((now - hoverStart).magnitude > HoverRadius)
-                {
-                    hovering = false;
-                    return;
-                }
-
-                if (tooltipStyle == null)
-                {
-                    tooltipStyle = new GUIStyle(HighLogic.Skin.box);
-                    tooltipStyle.richText = true;
-                    tooltipStyle.wordWrap = false;
-                    tooltipStyle.alignment = TextAnchor.UpperLeft;
-                    tooltipStyle.normal.textColor = new Color(0.85f, 0.85f, 0.85f, 1f);
-                }
-
-                GUIContent content = new GUIContent(TooltipText);
-                Vector2 size = tooltipStyle.CalcSize(content);
-                float mouseX = now.x;
-                float mouseY = Screen.height - now.y;
-                // Above the cursor when the toolbar is in the lower half, below it otherwise (flight toolbar is top right).
-                float x = Mathf.Clamp(mouseX - size.x / 2f, 4f, Mathf.Max(4f, Screen.width - size.x - 4f));
-                float y = mouseY > Screen.height / 2f ? mouseY - size.y - 16f : mouseY + 24f;
-                y = Mathf.Clamp(y, 4f, Mathf.Max(4f, Screen.height - size.y - 4f));
-                GUI.Box(new Rect(x, y, size.x, size.y), content, tooltipStyle);
-
-                if (!tooltipLogged)
-                {
-                    tooltipLogged = true;
-                    Log.Info("button: tooltip shown scene=" + HighLogic.LoadedScene);
-                }
+                return;
             }
-            catch (Exception e)
+            Vector2 mouse = MousePosition();
+            if ((mouse - hoverStart).magnitude > HoverRadius)
             {
-                Log.Error("LauncherButton.DrawTooltip", e);
+                hovering = false;
+                return;
+            }
+            if (tooltipStyle == null)
+            {
+                tooltipStyle = new GUIStyle(HighLogic.Skin.box);
+                tooltipStyle.richText = true;
+                tooltipStyle.wordWrap = false;
+                tooltipStyle.alignment = TextAnchor.UpperLeft;
+                tooltipStyle.normal.textColor = new Color(0.85f, 0.85f, 0.85f, 1f);
+            }
+            GUIContent content = new GUIContent(TooltipText);
+            Vector2 size = tooltipStyle.CalcSize(content);
+            float mouseY = Screen.height - mouse.y; // the user interface counts from the top, the mouse from the bottom
+            // Centred on the mouse; below it in the upper half of the screen, above it in the lower half; never outside the
+            // screen.
+            float x = mouse.x - size.x / 2f;
+            float y = mouseY > Screen.height / 2f ? mouseY - size.y - 16f : mouseY + 24f;
+            x = Mathf.Clamp(x, 4f, Mathf.Max(4f, Screen.width - size.x - 4f));
+            y = Mathf.Clamp(y, 4f, Mathf.Max(4f, Screen.height - size.y - 4f));
+            GUI.Box(new Rect(x, y, size.x, size.y), content, tooltipStyle);
+            if (!tooltipLogged)
+            {
+                tooltipLogged = true;
+                Log.Info("button: tooltip shown scene=" + HighLogic.LoadedScene);
             }
         }
 
-        private static void Nothing()
-        {
-        }
+        // ----- Pictures -----
 
+        /// <summary>One of the three pictures. All are loaded at the first call; a missing one becomes a plain square.</summary>
         private static Texture2D Icon(int index)
         {
             if (icons == null)
             {
                 icons = new Texture2D[IconNames.Length];
-                for (int i = 0; i < IconNames.Length; i++)
+                for (int i = 0; i < icons.Length; i++)
                 {
-                    icons[i] = LoadIcon(IconNames[i], i);
+                    string path;
+                    icons[i] = LoadPng(IconNames[i], out path);
+                    if (icons[i] == null)
+                    {
+                        Log.Info("button: icon " + IconNames[i] + ".png missing or unreadable at " + path + ", using a plain square");
+                        icons[i] = PlainSquare(i);
+                    }
                 }
             }
             return icons[index];
         }
 
-        // Toolbar icon, or a plain fallback square with one log line naming the path tried (spec S6.2, L6).
-        private static Texture2D LoadIcon(string name, int index)
-        {
-            string path;
-            Texture2D texture = LoadPng(name, out path);
-            if (texture != null)
-            {
-                return texture;
-            }
-            Log.Info("button: icon " + name + ".png missing or unreadable at " + path + ", using a plain square");
-            return Fallback(index);
-        }
-
-        // Reads GameData/SlowMoImpacts/Icons/<name>.png from the file bytes, not through KSP's GameDatabase, so the
-        // texture-quality setting cannot shrink and blur it. Returns null when the file is missing or unreadable;
-        // the caller logs it. Also used by the settings window for its mode-button images (spec S6.3c).
+        /// <summary>
+        /// Loads a picture from the mod's Icons folder. The file is read directly instead of through KSP's texture loader, which
+        /// would shrink and blur it at low texture quality settings.
+        /// </summary>
+        /// <param name="name">File name without ".png".</param>
+        /// <param name="path">The full path that was tried, for the caller's log line.</param>
+        /// <returns>The picture, or null when the file is missing or damaged.</returns>
         internal static Texture2D LoadPng(string name, out string path)
         {
-            path = Path.Combine(Path.Combine(Path.Combine(Path.Combine(KSPUtil.ApplicationRootPath, "GameData"),
-                "SlowMoImpacts"), "Icons"), name + ".png");
+            path = Path.Combine(Settings.ModFolder, "Icons", name + ".png");
             try
             {
                 if (File.Exists(path))
                 {
+                    // The size does not matter: LoadImage sets it to that of the file.
                     Texture2D texture = new Texture2D(2, 2, TextureFormat.ARGB32, false);
                     if (texture.LoadImage(File.ReadAllBytes(path)))
                     {
@@ -309,18 +306,30 @@ namespace SlowMoImpacts
             return null;
         }
 
-        private static Texture2D Fallback(int index)
+        /// <summary>
+        /// A stand-in for a missing picture: a square with a border whose colour tells the state (grey: off, yellow: before
+        /// impact, red: at impact).
+        /// </summary>
+        private static Texture2D PlainSquare(int index)
         {
-            Color fill = index == 0 ? new Color(0.18f, 0.2f, 0.21f, 1f) : new Color(0.85f, 0.85f, 0.85f, 1f);
-            Color edge = index == 0 ? new Color(0.5f, 0.5f, 0.5f, 1f) : (index == 1 ? new Color(1f, 0.82f, 0.12f, 1f) : new Color(0.88f, 0.13f, 0.13f, 1f));
-            const int size = 38;
-            Texture2D texture = new Texture2D(size, size, TextureFormat.ARGB32, false);
-            for (int y = 0; y < size; y++)
+            const int border = 4;
+            Color fill = index == IconOff ? new Color(0.18f, 0.2f, 0.21f, 1f) : new Color(0.85f, 0.85f, 0.85f, 1f);
+            Color edge = new Color(0.5f, 0.5f, 0.5f, 1f);
+            if (index == IconPredict)
             {
-                for (int x = 0; x < size; x++)
+                edge = new Color(1f, 0.82f, 0.12f, 1f);
+            }
+            else if (index == IconContact)
+            {
+                edge = new Color(0.88f, 0.13f, 0.13f, 1f);
+            }
+            Texture2D texture = new Texture2D(IconSize, IconSize, TextureFormat.ARGB32, false);
+            for (int y = 0; y < IconSize; y++)
+            {
+                for (int x = 0; x < IconSize; x++)
                 {
-                    bool border = x < 4 || y < 4 || x >= size - 4 || y >= size - 4;
-                    texture.SetPixel(x, y, border ? edge : fill);
+                    bool atEdge = x < border || y < border || x >= IconSize - border || y >= IconSize - border;
+                    texture.SetPixel(x, y, atEdge ? edge : fill);
                 }
             }
             texture.Apply();

@@ -32,10 +32,11 @@ The mod is **on** after a new install, in the "At impact" mode. In your first fl
 - **Only hits that matter.** The speed that counts comes from KSP's own break rule for the parts that would touch first (landing gear included), so a normal landing, take-off or taxi does not trigger it.
 - **Smooth start.** The game speed is lowered by a fifth on each physics step until it reaches the slowest step. A sudden jump to a very slow rate can tear weak joints apart.
 - **Protection against break-ups caused by slow motion itself.** While the physics steps are shorter, joints are strengthened to match, then restored; before a predicted hit, KSP's collision damage is briefly held off for your craft while slow motion starts; and overlapping debris is kept from being thrown apart.
-- **Auto-end.** After 1 game second without danger (on by default), the game speeds up smoothly back to 1x within 1.5 seconds.
+- **Auto-end.** On by default. After 1 game second without danger, or once every piece of the crash has been moving slower than 1 m/s for about 6 real seconds, the game speeds up smoothly back to 1x within 1.5 seconds. 3 seconds later (1 second in "Before impact") the mod is ready for the next hit, also while wreckage is still exploding.
 - **Ending it yourself.** Go back to 1x with KSP's stop-warp key (default "/", Settings > Input, "Time warp stop"). After you end it, slow motion does not come back for the same crash, only for a new one.
 - **Your own slow motion is left alone.** If you are already at a physics rate below 1x (for example a Better Time Warp slow-motion set), the mod does not take over.
-- **Impact report.** After each crash, one report goes into KSP's message list (the envelope button): what was hit, at which speed, which part breaks at which speed, the damage, the kerbals lost and how long the slow motion lasted. It waits (up to about 20 seconds) for the pieces to stop moving. On a tumbling craft, the hardest hit speed in the report can read high.
+- **Parts with more than one collider.** In slow motion, only an outer collision shape of a part (an engine nozzle, for example) may touch something in a physics step, and KSP ignores such a contact. The mod passes a hard one on to KSP's own damage rule, so parts do not survive hits that would destroy them at normal speed.
+- **Impact report.** After each crash, one report goes into KSP's message list (the envelope button): which part hit what, why a lost part was lost (hit, water, G-force, pressure, overheating, broken joint or gear), at which speed, which part breaks at which speed, the damage, the kerbals lost and how long the slow motion lasted (without pauses). There is no report when nothing broke and you ended slow motion yourself. It waits (up to about 20 seconds) for the pieces to stop moving. On a tumbling craft, the hardest hit speed in the report can read high.
 - **Your rates are restored.** The mod uses its own slow-motion steps only while slow motion runs, then puts your previous warp rates back.
 
 ## Settings window (right click)
@@ -46,7 +47,7 @@ The mod is **on** after a new install, in the "At impact" mode. In your first fl
 - **Trigger:** "At impact" or "Before impact". Clicking a mode also turns the mod on.
 - **Watch:** what may start slow motion. At least one stays on.
   - *Ground:* the ground, buildings and the runway.
-  - *Water:* the sea.
+  - *Water:* the sea, including a part of your craft that the water destroys.
   - *Craft:* other craft. Off by default, still being tested.
   - *Kerbals:* kerbals on EVA, including the one you fly. Off by default, still being tested.
   - *Part loss:* a part of your craft is destroyed or breaks off. Off by default.
@@ -56,15 +57,16 @@ The mod is **on** after a new install, in the "At impact" mode. In your first fl
 - **Limit overlap push:** keeps overlapping pieces from being thrown apart during slow motion. On by default. With it off, nearby debris may explode.
 - **Slow-motion steps:** the three rates of the mod's own physics warp (default 0.5x, 0.25x and 0.1x). An impact goes to step 3. The lowest allowed step is 0.05x. Below 0.1x, weak joints may snap when slow motion starts.
 - **Look-ahead:** how far ahead "Before impact" looks, in game seconds (0.2 to 10, default 2).
-- **Auto-end after:** game seconds without danger before the auto-end (0.2 to 30, default 1).
+- **Auto-end after:** game seconds without danger before the auto-end (0.2 to 30, default 1). A wreck that has come to rest ends slow motion sooner.
 - **Apply / Defaults:** saves the five fields, or restores their defaults. A green note means saved; a red-orange note names what was not accepted.
 
-Settings are kept in `GameData/SlowMoImpacts/PluginData/settings.cfg` (created on the first change). They apply to every save game.
+Settings are kept in `GameData/SlowMoImpacts/PluginData/settings.cfg` (created on the first change). They apply to every save game. Settings that the window does not show have a comment line in the file.
 
 Keys for clashes with other mods, all `True` by default:
 
 - `rampGuard` (file only): holds off KSP's collision damage while slow motion starts before a predicted hit.
 - `jointScale` (file only): strengthens joints while the physics steps are shorter.
+- `hullDamage` (file only): full damage in slow motion for parts with more than one collider, such as engines (see above).
 - `pushLimit`: the "Limit overlap push" checkbox.
 
 The key `diagnostics` (`False` by default) is the "Diagnostics in log" checkbox.
@@ -83,6 +85,7 @@ The key `diagnostics` (`False` by default) is the "Diagnostics in log" checkbox.
 ## Good to know
 
 - Physics warp is global in KSP: every loaded craft slows down, not only yours.
+- Physics is not exactly the same in slow motion as at normal speed: a crash can break a few parts more or less.
 - While the mod is on, KSP's "physics warp" warning dialog is not shown (it would pop up at every slow-motion start). Turning the mod off brings back your own setting.
 - At 0.1x the game runs 10 times slower in real time, and your control inputs take effect just as slowly; at 0.05x, 20 times. 0.1x is a good lowest step if you want to fly out of a dive.
 
@@ -92,6 +95,10 @@ The key `diagnostics` (`False` by default) is the "Diagnostics in log" checkbox.
 2. Repeat the problem.
 3. Untick the box again (the log grows quickly while it is on).
 4. Attach `KSP.log` from your KSP folder to an [issue](https://github.com/silkiebear/SlowMoImpacts/issues) or to the forum thread, before you start KSP again. The mod's lines start with `[SlowMoImpacts]`.
+
+## Reading the source
+
+Start with [`src/SlowMoController.cs`](src/SlowMoController.cs). It opens with an overview of how the mod works, what each file does and the KSP words used in the comments. Every class, method and field is explained where it stands.
 
 ## Building from source
 

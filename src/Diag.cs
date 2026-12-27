@@ -1,50 +1,190 @@
 using System.Collections.Generic;
-using System.Globalization;
 using UnityEngine;
 
 namespace SlowMoImpacts
 {
-    // Diagnostic log lines (spec S11). Off by default: the window checkbox " Diagnostics in log" (settings key diagnostics,
-    // CHANGED 0.3.8.1) switches them on, also in mid-flight. Every method that logs or gathers data returns at once while the
-    // setting is off; SceneStart and SessionStart only reset counters. Lines start "diag: " (spec L36 to L41, L46 to L50).
+    /// <summary>
+    /// Detailed log lines for finding out what happened in a crash; each starts with "diag: ". They are off by default and
+    /// switched on with the checkbox "Diagnostics in log". While that is off, every method here returns at once, before any text
+    /// is put together. Nothing in this class changes what the mod does.
+    ///
+    /// Fields that appear in many of the lines: rate = game speed, dtMs = length of a physics step in ms, t = game seconds since
+    /// slow motion started, alt = height in m, owned = the part belongs to the crash that is going on, guard / push / jscale =
+    /// state of RampGuard, PushLimit and JointScale.
+    /// </summary>
     internal static class Diag
     {
-        private const int MaxHardContactLines = 60;  // per session, contacts at HardSpeed or more
-        private const int MaxSoftContactLines = 20;  // per session, slower contacts
-        private const int MaxLossLines = 80;         // per session
-        private const int MaxDecoupleLines = 40;     // per session
-        private const int MaxCrashLines = 30;        // per session
-        private const float MinContactSpeed = 1f;    // m/s; slower contacts are remembered but not logged
-        private const float HardSpeed = 5f;          // m/s
-        private const float TouchSpeed = 2f;         // m/s; a contact of the active craft outside an incident (NEW 0.3.4.1)
-        private const float NearGap = 50f;           // m between the two craft's sweep spheres
-        private const float NearEvery = 0.5f;        // real seconds between two lines with the same key
-        private const float LastContactWindow = 0.5f; // game seconds: a part lost this soon after a contact names that contact
+        /// <summary>Limits how often one kind of line is written per session. A crash can cause thousands.</summary>
+        private sealed class LineCap
+        {
+            /// <summary>Lines allowed.</summary>
+            private readonly int max;
 
+            /// <summary>Written once when they are used up.</summary>
+            private readonly string farewell;
+
+            /// <summary>Lines asked for so far.</summary>
+            private int count;
+
+            /// <summary>Makes a cap of this many lines per session.</summary>
+            internal LineCap(int max, string farewell)
+            {
+                this.max = max;
+                this.farewell = farewell;
+            }
+
+            /// <summary>Starts counting again.</summary>
+            internal void Reset()
+            {
+                count = 0;
+            }
+
+            /// <summary>Counts one line. False when it must not be written.</summary>
+            internal bool Allows()
+            {
+                count++;
+                if (count == max + 1)
+                {
+                    Log.Info(farewell);
+                }
+                return count <= max;
+            }
+        }
+
+        /// <summary>The last contact of a part, to explain why it was lost.</summary>
         private struct LastContact
         {
+            /// <summary>Speed in m/s.</summary>
             internal float Speed;
+
+            /// <summary>What it touched.</summary>
             internal string Other;
+
+            /// <summary>Game time.</summary>
             internal float Time;
         }
 
+        /// <summary>
+        /// The nearest part a sweep towards another craft has met, and what became of it (see ImpactPredictor.CheckPart).
+        /// </summary>
+        internal struct SweepResult
+        {
+            /// <summary>Distance along the sweep in metres.</summary>
+            internal float Distance;
+
+            /// <summary>The part.</summary>
+            internal Part Part;
+
+            /// <summary>Game seconds to impact.</summary>
+            internal float Tti;
+
+            /// <summary>Speed into the surface in m/s.</summary>
+            internal float NormalSpeed;
+
+            /// <summary>Threshold for breaking something, in m/s.</summary>
+            internal float Threshold;
+
+            /// <summary>Threshold for a solar panel or the like, in m/s; -1 when there is none.</summary>
+            internal float DeployThreshold;
+
+            /// <summary>"part" or "deployable" when it triggered, otherwise why not.</summary>
+            internal string Outcome;
+
+            /// <summary>The sweep met nothing.</summary>
+            internal static SweepResult Nothing
+            {
+                get { return new SweepResult { Distance = float.MaxValue, Tti = -1f, DeployThreshold = -1f, Outcome = "miss" }; }
+            }
+        }
+
+        /// <summary>Contacts slower than this many m/s are remembered but not logged.</summary>
+        private const float MinContactSpeed = 1f;
+
+        /// <summary>
+        /// Contacts from this many m/s on count as hard and have a cap of their own, so soft ones cannot use up their lines.
+        /// </summary>
+        private const float HardSpeed = 5f;
+
+        /// <summary>Between crashes, contacts of the active craft are logged from this many m/s on.</summary>
+        private const float TouchSpeed = 2f;
+
+        /// <summary>Other craft are logged when they are closer than this many metres.</summary>
+        private const float NearGap = 50f;
+
+        /// <summary>Real seconds between two lines about the same thing.</summary>
+        private const float RepeatSeconds = 0.5f;
+
+        /// <summary>A contact explains the loss of a part for this many game seconds.</summary>
+        private const float LastContactWindow = 0.5f;
+
+        /// <summary>The largest physics step in seconds. Contacts closer together than this are taken as one moment.</summary>
+        private const float OneStep = 0.02f;
+
+        /// <summary>Cap for contacts from <see cref="HardSpeed"/> on.</summary>
+        private static readonly LineCap hardContacts = new LineCap(60, "diag: contact lines capped at 60 for this session (5 m/s or more)");
+
+        /// <summary>Cap for slower contacts.</summary>
+        private static readonly LineCap softContacts = new LineCap(20, "diag: contact lines capped at 20 for this session (below 5 m/s)");
+
+        /// <summary>Cap for lost parts.</summary>
+        private static readonly LineCap losses = new LineCap(80, "diag: partlost lines capped at 80 for this session");
+
+        /// <summary>Cap for decoupled parts.</summary>
+        private static readonly LineCap decouples = new LineCap(40, "diag: decouple lines capped at 40 for this session");
+
+        /// <summary>Cap for KSP's crash events.</summary>
+        private static readonly LineCap crashEvents = new LineCap(30, "diag: crash event lines capped at 30");
+
+        /// <summary>The last contact of each part, by flightID.</summary>
         private static readonly Dictionary<uint, LastContact> lastContact = new Dictionary<uint, LastContact>();
+
+        /// <summary>For lines that repeat: the real time from which the next one is allowed.</summary>
         private static readonly Dictionary<string, float> nextLine = new Dictionary<string, float>();
-        private static int hardLines;
-        private static int softLines;
-        private static int lossLines;
-        private static int decoupleLines;
-        private static int crashLines;
+
+        /// <summary>Game time when slow motion last started; -1 when it has not in this scene.</summary>
         private static float sessionStart = -1f;
+
+        /// <summary>The line about Unity's physics settings has been written in this scene.</summary>
         private static bool physicsLogged;
 
+        /// <summary>The player has switched diagnostics on.</summary>
         private static bool On
         {
             get { return Settings.DiagnosticsOn; }
         }
 
-        // The checkbox was ticked in flight: write the header lines (L36 and L46), so a log switched on late still names the
-        // version, the settings and Unity's physics settings.
+        /// <summary>A flight scene has started.</summary>
+        internal static void SceneStart()
+        {
+            lastContact.Clear();
+            nextLine.Clear();
+            ResetCaps();
+            sessionStart = -1f;
+            physicsLogged = false;
+            Build();
+        }
+
+        /// <summary>A slow-motion session has started.</summary>
+        internal static void SessionStart()
+        {
+            ResetCaps();
+            sessionStart = Time.time;
+        }
+
+        /// <summary>Allows every kind of line again.</summary>
+        private static void ResetCaps()
+        {
+            hardContacts.Reset();
+            softContacts.Reset();
+            losses.Reset();
+            decouples.Reset();
+            crashEvents.Reset();
+        }
+
+        /// <summary>
+        /// The checkbox was ticked in flight: writes the two header lines, so the log says which version and settings it is
+        /// about.
+        /// </summary>
         internal static void TurnedOn(Vessel vessel)
         {
             physicsLogged = false;
@@ -52,43 +192,17 @@ namespace SlowMoImpacts
             PhysicsSettings(vessel);
         }
 
-        // Line L36, once per flight scene and when the checkbox is ticked.
-        internal static void Build()
+        /// <summary>Header line: version and protections.</summary>
+        private static void Build()
         {
-            if (!On)
+            if (On)
             {
-                return;
+                Log.Info("diag: build version=" + typeof(Diag).Assembly.GetName().Version + " rampGuard=" + Settings.RampGuardOn
+                    + " pushLimit=" + Settings.PushLimitOn + " rampFactor=" + Fmt.F2(WarpControl.RampFactor) + " jointScale=" + Settings.JointScaleOn);
             }
-            Log.Info("diag: build version=" + typeof(Diag).Assembly.GetName().Version + " rampGuard=" + Settings.RampGuardOn + " pushLimit=" + Settings.PushLimitOn
-                + " rampFactor=" + F2(WarpControl.RampFactor) + " jointScale=" + Settings.JointScaleOn);
         }
 
-        internal static void SceneStart()
-        {
-            lastContact.Clear();
-            nextLine.Clear();
-            hardLines = 0;
-            softLines = 0;
-            lossLines = 0;
-            decoupleLines = 0;
-            crashLines = 0;
-            sessionStart = -1f;
-            physicsLogged = false;
-        }
-
-        // A new session (also a merged one): the line caps start again.
-        internal static void SessionStart()
-        {
-            hardLines = 0;
-            softLines = 0;
-            lossLines = 0;
-            decoupleLines = 0;
-            crashLines = 0;
-            sessionStart = Time.time;
-        }
-
-        // Line L46 (NEW 0.3.4.1), once per flight scene when the mod first arms: Unity's physics settings as KSP left them, and the
-        // push-apart limit of the active craft's root part. Answers whether the push limit (spec S4.10) changes anything.
+        /// <summary>Header line, once per scene: Unity's physics settings as KSP has set them.</summary>
         internal static void PhysicsSettings(Vessel vessel)
         {
             if (!On || physicsLogged || vessel == null)
@@ -97,215 +211,159 @@ namespace SlowMoImpacts
             }
             physicsLogged = true;
             Rigidbody root = vessel.rootPart != null ? vessel.rootPart.rb : null;
-            // CHANGED 0.3.4.1 run 2 of 3d1 (19 Dec 2026): Physics.defaultMaxDepenetrationVelocity does not exist in KSP 1.12.5's
-            // Unity 2019.4 (error CS0117), so "depenetration=" is always n/a; the real values are in " rootBody=" and in the push
-            // line's "before=" (line L44).
-            Log.Info("diag: physics depenetration=n/a"
-                + " rootBody=" + (root != null ? PushLimit.Num(root.maxDepenetrationVelocity) : "none")
-                + " bounce=" + F2(UnityEngine.Physics.bounceThreshold) + " iterations=" + UnityEngine.Physics.defaultSolverIterations
-                + " velocityIterations=" + UnityEngine.Physics.defaultSolverVelocityIterations
-                + " contactOffset=" + F3(UnityEngine.Physics.defaultContactOffset) + " vessel=" + VesselName(vessel));
+            // "depenetration" stays in the line for the test script; Unity 2019.4 has no such global setting, only one per body.
+            Log.Info("diag: physics depenetration=n/a rootBody=" + (root != null ? Fmt.ShortOrExponent(root.maxDepenetrationVelocity) : "none")
+                + " bounce=" + Fmt.F2(Physics.bounceThreshold) + " iterations=" + Physics.defaultSolverIterations
+                + " velocityIterations=" + Physics.defaultSolverVelocityIterations + " contactOffset=" + Fmt.F3(Physics.defaultContactOffset)
+                + " vessel=" + NameOf(vessel));
         }
 
-        // Line L38: a contact of a part with a sensor. incident = an incident is open (session, re-arm wait or the report's
-        // pending time); then every craft's parts count (3d adds sensors to every loaded craft at a session start, see Sensors).
-        // owned = the other part belongs to the same incident (a piece of the same craft). Outside an incident (NEW 0.3.4.1) only
-        // contacts of the active craft at TouchSpeed or more, at most one line every NearEvery real seconds. bound (NEW 0.3.7.1) = the
-        // highest speed the two craft's motion allows (spec S2.3e); speed= stays Unity's own value here.
-        internal static void Contact(Part part, Collision collision, bool owned, bool incident, float bound)
+        /// <summary>A part has touched something.</summary>
+        /// <param name="part">The part.</param>
+        /// <param name="collision">Unity's description of the contact.</param>
+        /// <param name="otherOwned">What it touched is a piece of the same crash.</param>
+        /// <param name="crashOpen">
+        /// A crash is going on (a report is open). Then the contacts of every craft are logged.
+        /// </param>
+        /// <param name="bound">The highest speed that was possible (see SlowMoController.ContactBound).</param>
+        internal static void Contact(Part part, Collision collision, bool otherOwned, bool crashOpen, float bound)
         {
-            if (!On || part == null || collision == null)
+            if (!On)
             {
                 return;
             }
+            GameObject other = collision.collider.gameObject;
+            Part otherPart = FlightGlobals.GetPartUpwardsCached(other);
+            string otherName = otherPart != null ? KspHelpers.PartName(otherPart) : other.name;
             float speed = collision.relativeVelocity.magnitude;
-            Collider other = collision.collider;
-            Part otherPart = other != null ? FlightGlobals.GetPartUpwardsCached(other.gameObject) : null;
-            string otherName = otherPart != null ? ImpactPredictor.PartName(otherPart) : (other != null ? other.gameObject.name : "none");
-            LastContact last;
-            last.Speed = speed;
-            last.Other = otherName;
-            last.Time = Time.time;
-            LastContact before;
-            if (!lastContact.TryGetValue(part.flightID, out before) || before.Time < Time.time - 0.02f || before.Speed < speed)
+            RememberContact(part, otherName, speed);
+
+            bool write;
+            if (!crashOpen)
             {
-                lastContact[part.flightID] = last;
+                write = part.vessel == FlightGlobals.ActiveVessel && speed >= TouchSpeed && Due("touch");
             }
-            if (!incident)
+            else if (speed < MinContactSpeed)
             {
-                if (part.vessel != FlightGlobals.ActiveVessel || speed < TouchSpeed || !Due("touch"))
-                {
-                    return;
-                }
+                write = false;
             }
             else
             {
-                if (speed < MinContactSpeed)
-                {
-                    return;
-                }
-                if (speed >= HardSpeed)
-                {
-                    hardLines++;
-                    if (hardLines > MaxHardContactLines)
-                    {
-                        if (hardLines == MaxHardContactLines + 1)
-                        {
-                            Log.Info("diag: contact lines capped at " + MaxHardContactLines + " for this session (5 m/s or more)");
-                        }
-                        return;
-                    }
-                }
-                else
-                {
-                    softLines++;
-                    if (softLines > MaxSoftContactLines)
-                    {
-                        if (softLines == MaxSoftContactLines + 1)
-                        {
-                            Log.Info("diag: contact lines capped at " + MaxSoftContactLines + " for this session (below 5 m/s)");
-                        }
-                        return;
-                    }
-                }
+                write = (speed >= HardSpeed ? hardContacts : softContacts).Allows();
             }
-            float separation = 0f;
-            ContactPoint[] points = collision.contacts;
-            if (points != null)
-            {
-                for (int i = 0; i < points.Length; i++)
-                {
-                    if (points[i].separation < separation)
-                    {
-                        separation = points[i].separation;
-                    }
-                }
-            }
-            string otherVessel = otherPart != null && otherPart.vessel != null ? otherPart.vessel.vesselName : "-";
-            Log.Info("diag: contact part=" + ImpactPredictor.PartName(part) + " other=" + otherName + " layer=" + (other != null ? other.gameObject.layer : -1)
-                + " owned=" + owned + " speed=" + F1(speed) + " bound=" + (bound < float.MaxValue ? F1(bound) : "none") + " sep=" + F3(separation)
-                + " rate=" + Rate() + " dtMs=" + F2(Time.fixedDeltaTime * 1000f)
-                + " alt=" + F1(Alt(part.vessel)) + " guard=" + RampGuard.Active + " push=" + PushLimit.Active + " jscale=" + F2(JointScale.Applied) + " t=" + Since()
-                + " vessel=" + VesselName(part.vessel) + " otherVessel=" + otherVessel);
-        }
-
-        // Line L39: a part is lost while an incident is open (cause die, joint or gear), with the contact that came just before.
-        // owned (NEW 0.3.4.1) = the part belongs to the incident craft; other craft's parts are logged too (3c2: resting debris on
-        // the launch pad exploded during a kerbal's slow motion).
-        internal static void PartLost(Part part, string cause, bool owned)
-        {
-            if (!On || part == null)
+            if (!write)
             {
                 return;
             }
-            lossLines++;
-            if (lossLines > MaxLossLines)
+
+            // The deepest overlap: Unity gives a negative separation for bodies that are inside each other.
+            float separation = 0f;
+            // Whether the part's main collider is among those that touch: KSP's crash check treats the others differently.
+            bool main = false;
+            ContactPoint[] points = collision.contacts;
+            for (int i = 0; points != null && i < points.Length; i++)
             {
-                if (lossLines == MaxLossLines + 1)
-                {
-                    Log.Info("diag: partlost lines capped at " + MaxLossLines + " for this session");
-                }
+                separation = Mathf.Min(separation, points[i].separation);
+                main |= part.collider != null && points[i].thisCollider == part.collider;
+            }
+            Log.Info("diag: contact part=" + KspHelpers.PartName(part) + " other=" + otherName + " layer=" + other.layer + " owned=" + otherOwned
+                + " speed=" + Fmt.F1(speed) + " bound=" + (bound < float.MaxValue ? Fmt.F1(bound) : "none") + " sep=" + Fmt.F3(separation) + " main=" + main
+                + StepText() + AltitudeText(part) + ProtectionsText()
+                + " vessel=" + NameOf(part.vessel) + " otherVessel=" + (otherPart != null ? NameOf(otherPart.vessel) : "-"));
+        }
+
+        /// <summary>Keeps the hardest contact of the part's latest moment.</summary>
+        private static void RememberContact(Part part, string other, float speed)
+        {
+            LastContact before;
+            if (!lastContact.TryGetValue(part.flightID, out before) || before.Time < Time.time - OneStep || before.Speed < speed)
+            {
+                lastContact[part.flightID] = new LastContact { Speed = speed, Other = other, Time = Time.time };
+            }
+        }
+
+        /// <summary>A part, joint or gear was lost during a crash.</summary>
+        internal static void PartLost(Part part, string cause, bool owned)
+        {
+            if (!On || !losses.Allows())
+            {
                 return;
             }
             string contact = "none";
             LastContact last;
             if (lastContact.TryGetValue(part.flightID, out last) && Time.time - last.Time <= LastContactWindow)
             {
-                contact = last.Other + "@" + F1(last.Speed) + " ago=" + F3(Time.time - last.Time);
+                contact = last.Other + "@" + Fmt.F1(last.Speed) + " ago=" + Fmt.F3(Time.time - last.Time);
             }
-            Log.Info("diag: partlost part=" + ImpactPredictor.PartName(part) + " cause=" + cause + " owned=" + owned + " alt=" + F1(Alt(part.vessel))
-                + " rate=" + Rate() + " dtMs=" + F2(Time.fixedDeltaTime * 1000f) + " guard=" + RampGuard.Active + " push=" + PushLimit.Active
-                + " jscale=" + F2(JointScale.Applied) + " t=" + Since() + " lastContact=" + contact + " vessel=" + VesselName(part.vessel));
+            Log.Info("diag: partlost part=" + KspHelpers.PartName(part) + " cause=" + cause + " owned=" + owned
+                + AltitudeText(part) + StepText() + ProtectionsText() + " lastContact=" + contact + " vessel=" + NameOf(part.vessel));
         }
 
-        // Line L47 (NEW 0.3.4.1): a part is decoupled while an incident is open (KSP's GameEvents.onPartDeCouple, fired in
-        // Part.decouple; K from the Part.cs decompile: a joint that breaks ends in decouple, and Part.Die decouples the children).
-        // 3c2: a remnant split into new vessels about 0.2 real s before its first part died, with no joint-break event.
+        /// <summary>
+        /// A part has separated from its parent during a crash. KSP does this for broken joints and for the children of a
+        /// destroyed part.
+        /// </summary>
         internal static void Decouple(Part part, bool owned)
         {
-            if (!On || part == null)
+            if (!On || !decouples.Allows())
             {
                 return;
             }
-            decoupleLines++;
-            if (decoupleLines > MaxDecoupleLines)
-            {
-                if (decoupleLines == MaxDecoupleLines + 1)
-                {
-                    Log.Info("diag: decouple lines capped at " + MaxDecoupleLines + " for this session");
-                }
-                return;
-            }
-            string parent = part.parent != null ? ImpactPredictor.PartName(part.parent) : "-";
-            Log.Info("diag: decouple part=" + ImpactPredictor.PartName(part) + " parent=" + parent + " owned=" + owned + " alt=" + F1(Alt(part.vessel))
-                + " rate=" + Rate() + " dtMs=" + F2(Time.fixedDeltaTime * 1000f) + " guard=" + RampGuard.Active + " push=" + PushLimit.Active
-                + " jscale=" + F2(JointScale.Applied) + " t=" + Since() + " vessel=" + VesselName(part.vessel));
+            Log.Info("diag: decouple part=" + KspHelpers.PartName(part) + " parent=" + (part.parent != null ? KspHelpers.PartName(part.parent) : "-")
+                + " owned=" + owned + AltitudeText(part) + StepText() + ProtectionsText() + " vessel=" + NameOf(part.vessel));
         }
 
-        // Line L48 (NEW 0.3.4.1): how fast the active craft turns (rad/s) at a session start, when the ramp is done, when the
-        // ramp guard ends and when the session ends (3c2 T4: guarded remnants spun improbably fast).
+        /// <summary>How fast the active craft turns, at certain moments of a session.</summary>
         internal static void Spin(Vessel vessel, string at)
         {
             if (!On || vessel == null)
             {
                 return;
             }
-            Log.Info("diag: spin at=" + at + " angVel=" + F2(vessel.angularVelocity.magnitude) + " srfSpeed=" + F1((float)vessel.srfSpeed)
-                + " rate=" + Rate() + " t=" + Since() + " vessel=" + VesselName(vessel));
+            Log.Info("diag: spin at=" + at + " angVel=" + Fmt.F2(vessel.angularVelocity.magnitude) + " srfSpeed=" + Fmt.F1((float)vessel.srfSpeed)
+                + " rate=" + Fmt.Short(Time.timeScale) + " t=" + SinceStart() + " vessel=" + NameOf(vessel));
         }
 
-        // Line L49 (NEW 0.3.4.1): KSP's crash or collision event (GameEvents.onCrash, onCollision) for a part of the active craft
-        // or of an open incident. 3c2 T8: KSP's Collision Enhancer exploded a falling rocket's probe core at 94 m/s before any
-        // Unity collision, so the mod saw no contact. active = the part was on the active craft; armed = the mod could start.
+        /// <summary>KSP has reported a crash.</summary>
+        /// <param name="kind">Which of KSP's two events it was: "crash" or "collision".</param>
+        /// <param name="part">The part that was destroyed.</param>
+        /// <param name="other">KSP's name for what it hit.</param>
+        /// <param name="active">The part was on the active craft.</param>
+        /// <param name="armed">The event may start slow motion.</param>
+        /// <param name="inSession">Slow motion is running already.</param>
         internal static void CrashEvent(string kind, Part part, string other, bool active, bool armed, bool inSession)
         {
-            if (!On)
+            if (!On || !crashEvents.Allows())
             {
                 return;
             }
-            crashLines++;
-            if (crashLines > MaxCrashLines)
-            {
-                if (crashLines == MaxCrashLines + 1)
-                {
-                    Log.Info("diag: crash event lines capped at " + MaxCrashLines);
-                }
-                return;
-            }
-            Log.Info("diag: crash event kind=" + kind + " part=" + (part != null ? ImpactPredictor.PartName(part) : "none") + " other=" + (other ?? "-")
-                + " active=" + active + " armed=" + armed + " inSession=" + inSession + " rate=" + Rate() + " t=" + Since());
+            Log.Info("diag: crash event kind=" + kind + " part=" + KspHelpers.PartName(part) + " other=" + (other ?? "-") + " active=" + active
+                + " armed=" + armed + " inSession=" + inSession + " rate=" + Fmt.Short(Time.timeScale) + " t=" + SinceStart());
         }
 
-        // Line L50 (NEW 0.3.4.1): at a session start, a contact sensor on every part of every loaded, unpacked craft, so contacts of
-        // bystanders (resting debris, other craft) reach line L38. The sensors stay; the controller ignores contacts of craft that
-        // are not the active one outside an incident.
+        /// <summary>
+        /// At the start of a session: puts contact sensors on all craft nearby, so contacts of bystanders are logged too.
+        /// </summary>
         internal static void Sensors()
         {
             if (!On)
             {
                 return;
             }
-            List<Vessel> loaded = FlightGlobals.VesselsLoaded;
-            if (loaded == null)
-            {
-                return;
-            }
             int added = 0;
             int vessels = 0;
-            for (int i = 0; i < loaded.Count; i++)
+            List<Vessel> loaded = FlightGlobals.VesselsLoaded;
+            for (int i = 0; loaded != null && i < loaded.Count; i++)
             {
-                Vessel v = loaded[i];
-                if (v == null || !v.loaded || v.packed || v.parts == null)
+                if (!KspHelpers.IsInPhysics(loaded[i]))
                 {
                     continue;
                 }
                 vessels++;
-                for (int j = 0; j < v.parts.Count; j++)
+                for (int j = 0; j < loaded[i].parts.Count; j++)
                 {
-                    Part p = v.parts[j];
-                    if (p != null && p.gameObject != null && p.gameObject.GetComponent<ContactSensor>() == null)
+                    if (ContactSensor.AddTo(loaded[i].parts[j]))
                     {
-                        p.gameObject.AddComponent<ContactSensor>();
                         added++;
                     }
                 }
@@ -316,11 +374,15 @@ namespace SlowMoImpacts
             }
         }
 
-        // Line L40: another loaded craft within NearGap metres (gap between the two sweep spheres). candidate = it gets the
-        // relative sweep this step (spec S2.4f). At most every NearEvery real seconds per other craft.
+        /// <summary>Another craft is close.</summary>
+        /// <param name="own">The active craft.</param>
+        /// <param name="other">The other craft.</param>
+        /// <param name="watched">Its Watch button is on.</param>
+        /// <param name="candidate">It gets a sweep of its own in this step.</param>
+        /// <param name="lookAhead">The look-ahead in game seconds.</param>
         internal static void Near(Vessel own, Vessel other, bool watched, bool candidate, float lookAhead)
         {
-            if (!On || own == null || other == null)
+            if (!On)
             {
                 return;
             }
@@ -329,32 +391,56 @@ namespace SlowMoImpacts
             {
                 return;
             }
-            float rel = (ImpactPredictor.ToV3(own.srf_velocity) - ImpactPredictor.ToV3(other.srf_velocity)).magnitude;
-            Log.Info("diag: near gap=" + F1(gap) + " rel=" + F2(rel) + " reach=" + F1(rel * lookAhead) + " watched=" + watched + " candidate=" + candidate
-                + " eva=" + own.isEVA + " other=" + VesselName(other));
+            float speed = (KspHelpers.ToV3(own.srf_velocity) - KspHelpers.ToV3(other.srf_velocity)).magnitude;
+            Log.Info("diag: near gap=" + Fmt.F1(gap) + " rel=" + Fmt.F2(speed) + " reach=" + Fmt.F1(speed * lookAhead) + " watched=" + watched
+                + " candidate=" + candidate + " eva=" + own.isEVA + " other=" + NameOf(other));
         }
 
-        // Line L41: the result of one relative sweep against `other` (spec S2.4f): the nearest of its parts that the sphere
-        // met, how it compared, and why it did or did not trigger. At most every NearEvery real seconds per other craft, except a
-        // trigger, which is always logged.
-        internal static void Sweep(Vessel other, float relSpeed, float radius, float length, int hitsOnOther, Part nearest, float tti,
-            float normalSpeed, float threshold, float deployThreshold, string outcome)
+        /// <summary>The result of a sweep towards another craft. A sweep that triggered is always logged.</summary>
+        /// <param name="other">The other craft.</param>
+        /// <param name="speed">Relative speed in m/s.</param>
+        /// <param name="radius">Radius of the sphere in metres.</param>
+        /// <param name="length">Length of the sweep in metres.</param>
+        /// <param name="hits">Number of hits on the craft's parts.</param>
+        /// <param name="nearest">The nearest of them.</param>
+        internal static void Sweep(Vessel other, float speed, float radius, float length, int hits, SweepResult nearest)
         {
-            if (!On || other == null)
+            if (!On)
             {
                 return;
             }
-            bool trigger = outcome == "part" || outcome == "deployable";
-            if (!Due("sweep|" + other.id) && !trigger)
+            bool triggered = nearest.Outcome == HitSource.Part || nearest.Outcome == HitSource.Deployable;
+            if (!Due("sweep|" + other.id) && !triggered)
             {
                 return;
             }
-            Log.Info("diag: sweep outcome=" + outcome + " part=" + (nearest != null ? ImpactPredictor.PartName(nearest) : "none")
-                + " state=" + DeployState(nearest) + " hits=" + hitsOnOther + " rel=" + F2(relSpeed) + " tti=" + F2(tti) + " normal=" + F2(normalSpeed)
-                + " threshold=" + F2(threshold) + " deployThreshold=" + (deployThreshold >= 0f ? F2(deployThreshold) : "none")
-                + " radius=" + F2(radius) + " length=" + F1(length) + " other=" + VesselName(other));
+            ModuleDeployablePart module = nearest.Part != null ? nearest.Part.FindModuleImplementing<ModuleDeployablePart>() : null;
+            Log.Info("diag: sweep outcome=" + nearest.Outcome + " part=" + (nearest.Part != null ? KspHelpers.PartName(nearest.Part) : "none")
+                + " state=" + (module != null ? module.deployState.ToString() : "-") + " hits=" + hits + " rel=" + Fmt.F2(speed)
+                + " tti=" + Fmt.F2(nearest.Tti) + " normal=" + Fmt.F2(nearest.NormalSpeed) + " threshold=" + Fmt.F2(nearest.Threshold)
+                + " deployThreshold=" + (nearest.DeployThreshold >= 0f ? Fmt.F2(nearest.DeployThreshold) : "none") + " radius=" + Fmt.F2(radius)
+                + " length=" + Fmt.F1(length) + " other=" + NameOf(other));
         }
 
+        /// <summary>Height above the ground of the vessel the part belongs to.</summary>
+        private static string AltitudeText(Part part)
+        {
+            return " alt=" + Fmt.F1(part.vessel != null ? (float)part.vessel.radarAltitude : -1f);
+        }
+
+        /// <summary>Game speed and length of a physics step.</summary>
+        private static string StepText()
+        {
+            return " rate=" + Fmt.Short(Time.timeScale) + " dtMs=" + Fmt.F2(Time.fixedDeltaTime * 1000f);
+        }
+
+        /// <summary>State of the three protections, and the time since the start.</summary>
+        private static string ProtectionsText()
+        {
+            return " guard=" + RampGuard.Active + " push=" + PushLimit.Active + " jscale=" + Fmt.F2(JointScale.Applied) + " t=" + SinceStart();
+        }
+
+        /// <summary>True when a line of this kind was last written long enough ago; counts as written then.</summary>
         private static bool Due(string key)
         {
             float now = Time.realtimeSinceStartup;
@@ -363,53 +449,20 @@ namespace SlowMoImpacts
             {
                 return false;
             }
-            nextLine[key] = now + NearEvery;
+            nextLine[key] = now + RepeatSeconds;
             return true;
         }
 
-        private static string DeployState(Part part)
+        /// <summary>Game seconds since slow motion started, or "-".</summary>
+        private static string SinceStart()
         {
-            if (part == null)
-            {
-                return "-";
-            }
-            ModuleDeployablePart module = part.FindModuleImplementing<ModuleDeployablePart>();
-            return module != null ? module.deployState.ToString() : "-";
+            return sessionStart >= 0f ? Fmt.F3(Time.time - sessionStart) : "-";
         }
 
-        private static float Alt(Vessel vessel)
-        {
-            return vessel != null ? (float)vessel.radarAltitude : -1f;
-        }
-
-        private static string VesselName(Vessel vessel)
+        /// <summary>The vessel's name, or "-".</summary>
+        private static string NameOf(Vessel vessel)
         {
             return vessel != null ? vessel.vesselName : "-";
-        }
-
-        private static string Since()
-        {
-            return sessionStart >= 0f ? F3(Time.time - sessionStart) : "-";
-        }
-
-        private static string Rate()
-        {
-            return Time.timeScale.ToString("0.###", CultureInfo.InvariantCulture);
-        }
-
-        private static string F1(float v)
-        {
-            return v.ToString("0.0", CultureInfo.InvariantCulture);
-        }
-
-        private static string F2(float v)
-        {
-            return v.ToString("0.00", CultureInfo.InvariantCulture);
-        }
-
-        private static string F3(float v)
-        {
-            return v.ToString("0.000", CultureInfo.InvariantCulture);
         }
     }
 }

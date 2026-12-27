@@ -3,10 +3,14 @@ using UnityEngine;
 
 namespace SlowMoImpacts
 {
-    // Loaded once at game start: logs the version (spec S9, line L1) and loads the settings file (spec S8).
+    /// <summary>
+    /// Runs once when the game starts: writes the version to the log and loads the settings. The KSPAddon attribute is what makes
+    /// KSP create this object; "Instantly" means at game start, "true" means only once.
+    /// </summary>
     [KSPAddon(KSPAddon.Startup.Instantly, true)]
     public class Startup : MonoBehaviour
     {
+        /// <summary>Called by Unity when the object is created.</summary>
         private void Awake()
         {
             try
